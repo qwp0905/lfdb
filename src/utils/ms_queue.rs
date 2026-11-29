@@ -43,10 +43,62 @@ pub struct MsQueue<T> {
 }
 impl<T> MsQueue<T> {
   pub fn new() -> Self {
-    let node = Owned::new(Node::dummy()).into_shared(unsafe { unprotected() });
-    let head = Atomic::from(node);
-    let tail = Atomic::from(node);
-    Self { head, tail }
+    Self {
+      head: Atomic::null(),
+      tail: Atomic::null(),
+    }
+  }
+
+  /**
+   * Head is set before tail, and nodes are linked only through tail, so a null
+   * head means no node has been linked yet.
+   */
+  fn ensure_init<'g>(
+    &self,
+    value: T,
+    guard: &'g Guard,
+  ) -> (Shared<'g, Node<T>>, Owned<Node<T>>) {
+    let tail = self.tail.load(Ordering::Acquire, guard);
+    if !tail.is_null() {
+      return (tail, Owned::new(Node::new(value)));
+    }
+
+    let mut spare = None;
+    let mut head = self.head.load(Ordering::Acquire, guard);
+    if head.is_null() {
+      match self.head.compare_exchange(
+        Shared::null(),
+        Owned::new(Node::dummy()),
+        Ordering::Release,
+        Ordering::Acquire,
+        guard,
+      ) {
+        Ok(installed) => head = installed,
+        Err(err) => {
+          head = err.current;
+          spare = Some(err.new);
+        }
+      }
+    }
+
+    let tail = match self.tail.compare_exchange(
+      Shared::null(),
+      head,
+      Ordering::Release,
+      Ordering::Acquire,
+      guard,
+    ) {
+      Ok(_) => head,
+      Err(err) => err.current,
+    };
+    let node = match spare {
+      Some(mut spare) => {
+        *spare = Node::new(value);
+        spare
+      }
+      None => Owned::new(Node::new(value)),
+    };
+    (tail, node)
   }
 
   #[cfg(all(test, not(loom)))]
@@ -55,9 +107,9 @@ impl<T> MsQueue<T> {
   }
 
   pub unsafe fn push_then(&self, value: T) -> PushGuard<T> {
-    let mut new = Owned::new(Node::new(value));
     let guard = pin();
-    let mut tail = self.tail.load(Ordering::Acquire, &guard);
+    let (mut tail, mut new) = self.ensure_init(value, &guard);
+
     loop {
       let tail_ref = unsafe { tail.deref() };
       let next = tail_ref.next.load(Ordering::Acquire, &guard);
@@ -100,6 +152,9 @@ impl<T> MsQueue<T> {
   pub fn pop_then(&self) -> Option<PopGuard<T>> {
     let guard = pin();
     let mut head = self.head.load(Ordering::Acquire, &guard);
+    if head.is_null() {
+      return None;
+    }
     loop {
       let next = unsafe { head.deref() }.next.load(Ordering::Acquire, &guard);
       if next.is_null() {
