@@ -190,7 +190,6 @@ impl Engine {
       event_bus.clone(),
       io_pool.clone(),
       metrics_registry.clone(),
-      &init_thread,
       manifest.wal_version,
     )?;
     let wal = wal.to_arc();

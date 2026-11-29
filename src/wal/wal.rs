@@ -8,7 +8,7 @@ use std::{
 use crossbeam::{atomic::AtomicCell, utils::Backoff};
 
 use crate::{
-  background::{EventBus, ThreadPool},
+  background::EventBus,
   blob::BlobMetadata,
   disk::{IOPool, Pointer},
   metrics::{measure, MetricsRegistry},
@@ -153,12 +153,11 @@ impl WriteAheadLog {
     event_bus: Arc<EventBus>,
     io_pool: Arc<IOPool>,
     metrics: Arc<MetricsRegistry>,
-    init_thread: &ThreadPool,
     replay_version: WALFormatVersion,
   ) -> Result<(Self, ReplayResult)> {
     info!("start to replay wal segments version: {}", replay_version);
 
-    let replay_result = replay(io_pool.clone(), init_thread, replay_version)?;
+    let replay_result = replay(&io_pool, replay_version)?;
 
     info!(
       "wal replay result: last_write_seq {} last_tx_id {} redo {} segments {} last snapshot {:?}",
