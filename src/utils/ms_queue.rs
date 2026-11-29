@@ -30,7 +30,7 @@ impl<T> Node<T> {
 }
 
 unsafe fn drop_node<T>(node: *const Node<T>) {
-  if !(*node).released.fetch_or(true, Ordering::Release) {
+  if !unsafe { (*node).released.fetch_or(true, Ordering::Release) } {
     return;
   }
   fence(Ordering::Acquire);
