@@ -11,10 +11,10 @@ on:
         description: "Benchmark filter (e.g. ycsb-a)"
         required: false
         default: ""
-      sample_size:
-        description: "Criterion sample size"
+      measurement_time:
+        description: "Criterion measurement time in seconds"
         required: false
-        default: "10"
+        default: ""
       record_count:
         description: "YCSB record count for pre-loading"
         required: false
@@ -79,8 +79,11 @@ jobs:
           YCSB_CACHE_SIZE: ${{ github.event.inputs.cache_size }}
         run: |
           FILTER="${{ github.event.inputs.filter }}"
-          SAMPLE="${{ github.event.inputs.sample_size }}"
-          ARGS="--sample-size $SAMPLE"
+          MEASUREMENT_TIME="${{ github.event.inputs.measurement_time }}"
+          ARGS=""
+          if [ -n "$MEASUREMENT_TIME" ]; then
+            ARGS="--measurement-time $MEASUREMENT_TIME"
+          fi
           if [ -n "$FILTER" ]; then
             ARGS="$ARGS --bench $FILTER"
           fi
