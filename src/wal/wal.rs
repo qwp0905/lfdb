@@ -5,16 +5,16 @@ use std::{
   time::Duration,
 };
 
-use crossbeam::{atomic::AtomicCell, utils::Backoff};
+use crossbeam::utils::Backoff;
 
 use crate::{
-  background::{EventBus, ThreadPool},
+  background::EventBus,
   blob::BlobMetadata,
   disk::{IOPool, Pointer},
   metrics::{measure, MetricsRegistry},
   page::PageAllocator,
   table::TableId,
-  utils::{error, info, AtomicRef, AtomicSBox},
+  utils::{error, info, AtomicRef, AtomicSBox, OnceBox},
   Error, Result,
 };
 
@@ -37,14 +37,23 @@ impl WALConfig {
 
 pub struct WALFailed;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum State {
-  Available,
-  Failed(io::ErrorKind),
+struct State {
+  error: OnceBox<io::ErrorKind>,
 }
 impl State {
+  fn new() -> Self {
+    Self {
+      error: OnceBox::new(),
+    }
+  }
+  fn load(&self) -> Option<io::ErrorKind> {
+    self.error.get().copied()
+  }
   fn is_available(&self) -> bool {
-    matches!(self, Self::Available)
+    self.load().is_none()
+  }
+  fn set_error(&self, err: io::ErrorKind) -> std::result::Result<(), io::ErrorKind> {
+    self.error.set(err).map_err(|&err| err)
   }
 }
 
@@ -82,7 +91,7 @@ pub struct WriteAheadLog {
   /**
    * A state of wal. If wal io fails, it switches to the failed state and requires a restart.
    */
-  state: AtomicCell<State>,
+  state: State,
 
   /**
    *  preload wal segment
@@ -134,7 +143,7 @@ impl WriteAheadLog {
       sync_completion,
       log_completion: LogCompletion::new(last_write_seq),
       durable_write_seq: AtomicWriteSeq::new(last_write_seq),
-      state: AtomicCell::new(State::Available),
+      state: State::new(),
       max_len,
       event_bus,
       metrics,
@@ -153,12 +162,11 @@ impl WriteAheadLog {
     event_bus: Arc<EventBus>,
     io_pool: Arc<IOPool>,
     metrics: Arc<MetricsRegistry>,
-    init_thread: &ThreadPool,
     replay_version: WALFormatVersion,
   ) -> Result<(Self, ReplayResult)> {
     info!("start to replay wal segments version: {}", replay_version);
 
-    let replay_result = replay(io_pool.clone(), init_thread, replay_version)?;
+    let replay_result = replay(&io_pool, replay_version)?;
 
     info!(
       "wal replay result: last_write_seq {} last_tx_id {} redo {} segments {} last snapshot {:?}",
@@ -186,10 +194,7 @@ impl WriteAheadLog {
    * failure event only reports that this transition happened.
    */
   fn failover(&self, err: io::ErrorKind) -> Error {
-    if let Err(State::Failed(prev)) = self
-      .state
-      .compare_exchange(State::Available, State::Failed(err))
-    {
+    if let Err(prev) = self.state.set_error(err) {
       return Error::WALFailed(prev);
     }
 
@@ -315,7 +320,7 @@ impl WriteAheadLog {
     let backoff = Backoff::new();
 
     loop {
-      if let State::Failed(kind) = self.state.load() {
+      if let Some(kind) = self.state.load() {
         return Err(Error::WALFailed(kind));
       }
 
@@ -400,7 +405,7 @@ impl WriteAheadLog {
   pub fn flush_until(&self, write_seq: WriteSeq) -> Result {
     let backoff = Backoff::new();
     loop {
-      if let State::Failed(kind) = self.state.load() {
+      if let Some(kind) = self.state.load() {
         return Err(Error::WALFailed(kind));
       }
       if !self.try_flush(write_seq).map_err(self.handle_failover())? {
@@ -460,7 +465,7 @@ impl WriteAheadLog {
   }
 
   pub fn is_available(&self) -> bool {
-    self.state.load().is_available()
+    self.state.is_available()
   }
 
   pub unsafe fn reuse_segments(&self, segments: Vec<WALSegment>) {
@@ -472,7 +477,7 @@ impl WriteAheadLog {
 
   pub fn close(&self) {
     self.sync_completion.drain();
-    if !self.state.load().is_available() {
+    if !self.state.is_available() {
       return;
     }
     self.preloader.close();

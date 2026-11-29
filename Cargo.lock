@@ -595,6 +595,7 @@ dependencies = [
  "loom",
  "lz4_flex",
  "rand",
+ "rayon",
  "tempfile",
  "thiserror",
  "uuid",

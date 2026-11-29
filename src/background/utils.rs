@@ -1,13 +1,11 @@
 use std::{
   panic::{catch_unwind, AssertUnwindSafe},
   process::abort,
-  sync::Arc,
+  sync::{Arc, Mutex},
   thread::{current, Builder, JoinHandle},
 };
 
-use crossbeam::atomic::AtomicCell;
-
-use crate::utils::error;
+use crate::utils::{error, ShortenedMutex};
 
 /**
  * Small utility types shared by background runtime implementations.
@@ -39,14 +37,14 @@ impl<'a, T, R> Clone for SharedFn<'a, T, R> {
  * safe at the API level: the first caller to `close` takes the handle, and all
  * later callers observe that the thread has already been closed.
  */
-pub struct ThreadSlot<T = ()>(AtomicCell<Option<JoinHandle<T>>>);
+pub struct ThreadSlot<T = ()>(Mutex<Option<JoinHandle<T>>>);
 impl<T> ThreadSlot<T> {
   pub const fn new(handle: JoinHandle<T>) -> Self {
-    Self(AtomicCell::new(Some(handle)))
+    Self(Mutex::new(Some(handle)))
   }
 
   pub fn close(&self) -> Option<JoinHandle<T>> {
-    self.0.take()
+    self.0.l().take()
   }
 }
 

@@ -1,7 +1,5 @@
-use crossbeam::channel::bounded;
-
 use super::*;
-use std::cell::Cell;
+use std::{cell::Cell, sync::mpsc::sync_channel};
 
 struct T {
   c: SBox<Cell<bool>>,
@@ -50,7 +48,7 @@ fn test_drop() {
 #[test]
 fn test_drop_with_move() {
   let c = SBox::new(Cell::new(false));
-  let (t, r) = bounded::<()>(1);
+  let (t, r) = sync_channel::<()>(1);
   let th = {
     let a = SBox::new(T::new(c.clone()));
     let b = a.clone();

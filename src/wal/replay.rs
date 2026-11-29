@@ -1,14 +1,10 @@
 use std::{
   collections::{BTreeMap, BTreeSet},
   path::PathBuf,
-  sync::Arc,
 };
-
-use crossbeam::channel::{unbounded, Sender};
 
 use super::{LogRecord, Operation, TxId, WALFormatVersion, WriteSeq, FILE_EXT};
 use crate::{
-  background::ThreadPool,
   blob::BlobMetadata,
   disk::{IOPool, Pointer, ScanIOHandle},
   error::Result,
@@ -82,11 +78,7 @@ impl RedoImage {
   }
 }
 
-pub fn replay(
-  io_pool: Arc<IOPool>,
-  init_thread: &ThreadPool,
-  _version: WALFormatVersion,
-) -> Result<ReplayResult> {
+pub fn replay(io_pool: &IOPool, _version: WALFormatVersion) -> Result<ReplayResult> {
   let mut files = Vec::new();
   for file in io_pool.read_dir()? {
     let filename = PathBuf::from(file.file_name());
@@ -99,15 +91,28 @@ pub fn replay(
 
   debug!("trying to replay {} segments.", files.len());
 
-  let (tx, rx) = unbounded();
-  let forked = init_thread.fork(files.into_iter(), scan_segment(io_pool, tx));
-
+  let mut segments = Vec::with_capacity(files.len());
   let mut state = ReplayState::new();
-  while let Ok(record) = rx.recv() {
-    state.apply(record)?;
+
+  for path in files {
+    let mut segment = io_pool.open_scan_io(&path)?;
+    let len = segment.len()?;
+
+    while segment.get_offset() + (LogRecord::LEN_BYTES as u64) < len {
+      let byte_len = u16::from_le_bytes(segment.read_array()?) as usize;
+      if segment.get_offset() + (byte_len as u64) > len {
+        break;
+      }
+
+      let buf = segment.read_to_vec(byte_len)?;
+      let Some(record) = LogRecord::read_from(&buf) else {
+        break;
+      };
+      state.apply(record)?;
+    }
+    segments.push(segment);
   }
 
-  let segments = forked.join().collect::<Result<Vec<_>>>()?;
   Ok(state.into_result(segments))
 }
 
@@ -302,28 +307,4 @@ fn within<V>(
   let mut kept = logs.split_off(&start);
   kept.split_off(&end);
   kept.into_values()
-}
-
-const fn scan_segment(
-  io_pool: Arc<IOPool>,
-  channel: Sender<LogRecord>,
-) -> impl Fn(PathBuf) -> Result<ScanIOHandle> {
-  move |path| {
-    let mut segment = io_pool.open_scan_io(&path)?;
-    let len = segment.len()?;
-
-    while segment.get_offset() + (LogRecord::LEN_BYTES as u64) < len {
-      let byte_len = u16::from_le_bytes(segment.read_array()?) as usize;
-      if segment.get_offset() + (byte_len as u64) > len {
-        break;
-      }
-
-      let buf = segment.read_to_vec(byte_len)?;
-      let Some(record) = LogRecord::read_from(&buf) else {
-        break;
-      };
-      channel.send(record).unwrap();
-    }
-    Ok(segment)
-  }
 }
