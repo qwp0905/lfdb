@@ -4,7 +4,7 @@
  * exposes the same shapes so call sites stay identical in both builds.
  */
 #[cfg(not(loom))]
-pub use crossbeam::utils::Backoff;
+pub use crossbeam_utils::Backoff;
 #[cfg(not(loom))]
 pub use std::sync::atomic::{
   fence, AtomicBool, AtomicPtr, AtomicU32, AtomicU8, AtomicUsize,

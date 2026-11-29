@@ -1,6 +1,7 @@
 use std::{alloc::Layout, mem::ManuallyDrop, sync::Arc};
 
-use crossbeam::{queue::ArrayQueue, utils::Backoff};
+use crossbeam_queue::ArrayQueue;
+use crossbeam_utils::Backoff;
 
 use super::{HeapBuffer, Page, PageMut, ALIGN};
 

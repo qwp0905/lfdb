@@ -9,7 +9,7 @@ use std::{
   time::{Duration, Instant},
 };
 
-use crossbeam::queue::SegQueue;
+use crossbeam_queue::SegQueue;
 
 use super::{PendingSegment, WALSegment};
 use crate::{

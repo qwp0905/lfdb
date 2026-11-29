@@ -4,10 +4,8 @@ use std::{
   thread::{current, Builder},
 };
 
-use crossbeam::{
-  deque::{Injector, Steal, Stealer, Worker},
-  utils::Backoff,
-};
+use crossbeam_deque::{Injector, Steal, Stealer, Worker};
+use crossbeam_utils::Backoff;
 
 use super::{
   create_task_with, AsyncTask, SharedFn, TaskFulfiller, ThreadParker, ThreadSlot,

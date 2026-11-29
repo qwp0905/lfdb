@@ -6,7 +6,7 @@ use std::{
   time::Instant,
 };
 
-use crossbeam::utils::Backoff;
+use crossbeam_utils::Backoff;
 
 use super::{max_iov, IOBackend, IO_RETRY};
 use crate::{

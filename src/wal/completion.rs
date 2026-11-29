@@ -6,8 +6,9 @@ use std::{
   thread::yield_now,
 };
 
-use crossbeam::{queue::SegQueue, utils::Backoff};
+use crossbeam_queue::SegQueue;
 use crossbeam_skiplist::SkipSet;
+use crossbeam_utils::Backoff;
 
 use super::{
   AppendOrder, AtomicWriteSeq, BatchedWrite, FsyncResult, LogRecord, SegmentGeneration,

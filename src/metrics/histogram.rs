@@ -4,7 +4,7 @@ use std::{
   time::{Duration, Instant},
 };
 
-use crossbeam::utils::Backoff;
+use crossbeam_utils::Backoff;
 
 const BUCKET_SIZE: usize = 25;
 

@@ -1,6 +1,6 @@
 use std::{cell::RefCell, mem::MaybeUninit, ptr::NonNull, sync::atomic::Ordering};
 
-use crossbeam::utils::CachePadded;
+use crossbeam_utils::CachePadded;
 
 use super::loom::{AtomicBool, AtomicPtr, AtomicUsize, Backoff, UnsafeCell};
 
