@@ -1,5 +1,7 @@
+use std::sync::Arc;
+
 use criterion::{BenchmarkGroup, Throughput, measurement::WallTime};
-use rayon::{ThreadPool, ThreadPoolBuilder};
+use crossbeam::channel::{Sender, unbounded};
 
 use crate::BenchmarkDB;
 
@@ -22,13 +24,6 @@ fn make_value(i: usize) -> Vec<u8> {
     .to_vec();
   v.resize(VALUE_SIZE, b'x');
   v
-}
-
-fn worker_pool() -> ThreadPool {
-  ThreadPoolBuilder::new()
-    .num_threads(CONC_THREADS)
-    .build()
-    .unwrap()
 }
 
 const CHUNK: usize = 1000;
@@ -120,23 +115,40 @@ where
 {
   let keys: Vec<_> = (0..CONC_SIZE).map(make_key).collect();
 
-  let engine = new();
-  pre_load(&engine, CONC_SIZE);
+  let engine = Arc::new(new());
+  pre_load(std::ops::Deref::deref(&engine), CONC_SIZE);
 
-  let pool = worker_pool();
+  let (tx, rx) = unbounded::<(Vec<u8>, Sender<()>)>();
+  let threads: Vec<_> = (0..CONC_THREADS)
+    .map(|_| {
+      let rx = rx.clone();
+      let e = engine.clone();
+      std::thread::spawn(move || {
+        while let Ok((k, done)) = rx.recv() {
+          e.get(TABLE, &k);
+          done.send(()).unwrap();
+        }
+      })
+    })
+    .collect();
+
   group
     .throughput(Throughput::Elements(CONC_SIZE as u64))
     .bench_function("bench", |b| {
       b.iter(|| {
-        pool.in_place_scope(|s| {
-          for k in &keys {
-            let engine = &engine;
-            s.spawn(move |_| engine.get(TABLE, k));
-          }
-        });
+        let mut waiting = Vec::with_capacity(CONC_SIZE);
+        for k in keys.iter().cloned() {
+          let (t, r) = unbounded();
+          tx.send((k, t)).unwrap();
+          waiting.push(r);
+        }
+        waiting.into_iter().for_each(|r| r.recv().unwrap());
       });
     });
   group.finish();
+
+  drop(tx);
+  threads.into_iter().for_each(|t| t.join().unwrap());
 }
 
 pub fn concurrent_insert<E, F>(mut group: BenchmarkGroup<WallTime>, new: F)
@@ -147,25 +159,41 @@ where
   let keys: Vec<_> = (0..CONC_SIZE).map(make_key).collect();
   let values: Vec<_> = (0..CONC_SIZE).map(make_value).collect();
 
-  let engine = new();
+  let engine = Arc::new(new());
 
-  let pool = worker_pool();
+  let (tx, rx) = unbounded::<(Vec<u8>, Vec<u8>, Sender<()>)>();
+  let threads: Vec<_> = (0..CONC_THREADS)
+    .map(|_| {
+      let rx = rx.clone();
+      let e = engine.clone();
+      std::thread::spawn(move || {
+        while let Ok((k, v, done)) = rx.recv() {
+          e.insert(TABLE, k, v);
+          done.send(()).unwrap();
+        }
+      })
+    })
+    .collect();
+
   group
     .throughput(Throughput::Elements(CONC_SIZE as u64))
     .bench_function("bench", |b| {
       b.iter(|| {
         engine.ensure_table(TABLE);
-        pool.in_place_scope(|s| {
-          for i in 0..CONC_SIZE {
-            let (k, v) = (keys[i].clone(), values[i].clone());
-            let engine = &engine;
-            s.spawn(move |_| engine.insert(TABLE, k, v));
-          }
-        });
+        let mut waiting = Vec::with_capacity(CONC_SIZE);
+        for i in 0..CONC_SIZE {
+          let (t, r) = unbounded();
+          tx.send((keys[i].clone(), values[i].clone(), t)).unwrap();
+          waiting.push(r);
+        }
+        waiting.into_iter().for_each(|r| r.recv().unwrap());
         engine.drop_table(TABLE);
       });
     });
   group.finish();
+
+  drop(tx);
+  threads.into_iter().for_each(|t| t.join().unwrap());
 }
 
 pub fn concurrent_update<E, F>(mut group: BenchmarkGroup<WallTime>, new: F)
@@ -176,22 +204,38 @@ where
   let keys: Vec<_> = (0..CONC_SIZE).map(make_key).collect();
   let values: Vec<_> = (0..CONC_SIZE).map(make_value).collect();
 
-  let engine = new();
-  pre_load(&engine, CONC_SIZE);
+  let engine = Arc::new(new());
+  pre_load(std::ops::Deref::deref(&engine), CONC_SIZE);
 
-  let pool = worker_pool();
+  let (tx, rx) = unbounded::<(Vec<u8>, Vec<u8>, Sender<()>)>();
+  let threads: Vec<_> = (0..CONC_THREADS)
+    .map(|_| {
+      let rx = rx.clone();
+      let e = engine.clone();
+      std::thread::spawn(move || {
+        while let Ok((k, v, done)) = rx.recv() {
+          e.insert(TABLE, k, v);
+          done.send(()).unwrap();
+        }
+      })
+    })
+    .collect();
+
   group
     .throughput(Throughput::Elements(CONC_SIZE as u64))
     .bench_function("bench", |b| {
       b.iter(|| {
-        pool.in_place_scope(|s| {
-          for i in 0..CONC_SIZE {
-            let (k, v) = (keys[i].clone(), values[i].clone());
-            let engine = &engine;
-            s.spawn(move |_| engine.insert(TABLE, k, v));
-          }
-        });
+        let mut waiting = Vec::with_capacity(CONC_SIZE);
+        for i in 0..CONC_SIZE {
+          let (t, r) = unbounded();
+          tx.send((keys[i].clone(), values[i].clone(), t)).unwrap();
+          waiting.push(r);
+        }
+        waiting.into_iter().for_each(|r| r.recv().unwrap());
       });
     });
   group.finish();
+
+  drop(tx);
+  threads.into_iter().for_each(|t| t.join().unwrap());
 }
