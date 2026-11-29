@@ -49,16 +49,18 @@ impl<T> WakerQueue<T> for WeakQueue<T> {
     self.get(index)
   }
 
-  fn pop_until(&self, mut predicate: impl FnMut(&T) -> bool) {
+  fn pop_until(&self, mut predicate: impl FnMut(&T) -> bool) -> bool {
     let len = self.len.load(Ordering::Relaxed).min(SLOTS);
     for index in 0..len {
-      if !self.published[index].swap(false, Ordering::Acquire) {
+      let published = &self.published[index];
+      if !published.load(Ordering::Relaxed) || !published.swap(false, Ordering::Acquire) {
         continue;
       }
       if predicate(self.get(index)) {
-        return;
+        return true;
       }
     }
+    false
   }
 }
 unsafe impl<T: Send> Send for WeakQueue<T> {}

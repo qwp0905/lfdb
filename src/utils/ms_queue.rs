@@ -155,14 +155,14 @@ impl<T> MsQueue<T> {
     }
   }
 
-  pub fn pop_until(&self, mut predicate: impl FnMut(&T) -> bool) {
+  pub fn pop_until(&self, mut predicate: impl FnMut(&T) -> bool) -> bool {
     let guard = pin();
-
     while let Some(node) = self.pop_node(&guard) {
       if predicate(unsafe { node.get_data() }) {
-        return;
+        return true;
       }
     }
+    false
   }
 
   fn pop_node<'g>(&self, guard: &'g Guard) -> Option<&'g Node<T>> {

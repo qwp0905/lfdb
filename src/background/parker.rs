@@ -117,7 +117,7 @@ pub(crate) trait WakerQueue<T>: Default {
   where
     Self: 'a;
   fn push(&self, value: T) -> Self::PushRef<'_>;
-  fn pop_until(&self, predicate: impl FnMut(&T) -> bool);
+  fn pop_until(&self, predicate: impl FnMut(&T) -> bool) -> bool;
 }
 impl<T> WakerQueue<T> for MsQueue<T> {
   type PushRef<'a>
@@ -129,7 +129,7 @@ impl<T> WakerQueue<T> for MsQueue<T> {
     unsafe { self.push_ref(value) }
   }
 
-  fn pop_until(&self, predicate: impl FnMut(&T) -> bool) {
+  fn pop_until(&self, predicate: impl FnMut(&T) -> bool) -> bool {
     MsQueue::pop_until(self, predicate)
   }
 }
@@ -144,9 +144,9 @@ impl<Q: WakerQueue<Waker>> ThreadParker<Q> {
     }
   }
 
-  pub fn wake_once(&self) {
+  pub fn wake_once(&self) -> bool {
     fence(Ordering::SeqCst);
-    self.queue.pop_until(Waker::try_wake);
+    self.queue.pop_until(Waker::try_wake)
   }
 
   pub fn wake_all(&self) {
