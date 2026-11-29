@@ -9,7 +9,7 @@ use crate::utils::{
     thread::{current, park, Thread},
     AtomicU8,
   },
-  MsQueue, PopGuard, PushGuard,
+  MsQueue, PushGuard,
 };
 
 /**
@@ -116,28 +116,21 @@ pub(crate) trait WakerQueue<T>: Default {
   type PushRef<'a>: Deref<Target = T>
   where
     Self: 'a;
-  type PopRef<'a>: Deref<Target = T>
-  where
-    Self: 'a;
   fn push(&self, value: T) -> Self::PushRef<'_>;
-  fn pop(&self) -> Option<Self::PopRef<'_>>;
+  fn pop_until(&self, predicate: impl FnMut(&T) -> bool);
 }
 impl<T> WakerQueue<T> for MsQueue<T> {
   type PushRef<'a>
     = PushGuard<T>
   where
     Self: 'a;
-  type PopRef<'a>
-    = PopGuard<T>
-  where
-    Self: 'a;
 
   fn push(&self, value: T) -> Self::PushRef<'_> {
-    unsafe { self.push_then(value) }
+    unsafe { self.push_ref(value) }
   }
 
-  fn pop(&self) -> Option<Self::PopRef<'_>> {
-    self.pop_then()
+  fn pop_until(&self, predicate: impl FnMut(&T) -> bool) {
+    MsQueue::pop_until(self, predicate)
   }
 }
 
@@ -151,20 +144,17 @@ impl<Q: WakerQueue<Waker>> ThreadParker<Q> {
     }
   }
 
-  pub fn wake_all(&self) {
-    fence(Ordering::SeqCst);
-    while let Some(waker) = self.queue.pop() {
-      waker.try_wake();
-    }
-  }
-
   pub fn wake_once(&self) {
     fence(Ordering::SeqCst);
-    while let Some(waker) = self.queue.pop() {
-      if waker.try_wake() {
-        return;
-      }
-    }
+    self.queue.pop_until(Waker::try_wake);
+  }
+
+  pub fn wake_all(&self) {
+    fence(Ordering::SeqCst);
+    self.queue.pop_until(|waker| {
+      waker.try_wake();
+      false
+    });
   }
   pub fn park_or_cancel<T>(&self, has_next: impl FnOnce() -> Option<T>) -> Option<T> {
     let waker = Waker::new();
