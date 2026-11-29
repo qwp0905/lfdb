@@ -11,9 +11,7 @@ use std::{
 use tempfile::TempDir;
 
 use super::*;
-use crate::{
-  background::ThreadBuilder, DefaultDiskBackend, DiskBackend, DiskTask, IOBackend, IOTask,
-};
+use crate::{DefaultDiskBackend, DiskBackend, DiskTask, IOBackend, IOTask};
 
 const TABLE: TableId = 1;
 
@@ -284,13 +282,11 @@ impl Fixture {
     wal.close();
     drop(wal);
 
-    let init_thread = ThreadBuilder::new().name("replay").count(1).pool();
     let (wal, result) = WriteAheadLog::replay(
       self.config(),
       self.event_bus.clone(),
       self.io_pool.clone(),
       self.metrics.clone(),
-      &init_thread,
       WALFormatVersion::CURRENT,
     )
     .unwrap();

@@ -6,7 +6,7 @@ use std::{
   thread::yield_now,
 };
 
-use crossbeam::{atomic::AtomicCell, queue::SegQueue, utils::Backoff};
+use crossbeam::{queue::SegQueue, utils::Backoff};
 use crossbeam_skiplist::SkipSet;
 
 use super::{
@@ -15,7 +15,7 @@ use super::{
 };
 use crate::{
   disk::Pointer,
-  utils::{AtomicBitmap, AtomicSizedBitmap, BatchQueue},
+  utils::{AtomicBitmap, AtomicSizedBitmap, BatchQueue, OnceBox},
 };
 
 const MAX_RECORD: usize = WAL_BLOCK_SIZE.div_ceil(LogRecord::MIN_BYTES);
@@ -61,7 +61,7 @@ pub struct WriteCompletion {
   queue: SegQueue<(Pointer, BatchedWrite)>,
   frontier: AtomicU64,
   completed: AtomicBitmap,
-  error: AtomicCell<Option<io::ErrorKind>>,
+  error: OnceBox<io::ErrorKind>,
 }
 impl WriteCompletion {
   pub fn new(capacity: usize) -> Self {
@@ -69,12 +69,12 @@ impl WriteCompletion {
       queue: SegQueue::new(),
       frontier: AtomicU64::new(0),
       completed: AtomicBitmap::new(capacity),
-      error: AtomicCell::new(None),
+      error: OnceBox::new(),
     }
   }
 
   pub fn error(&self) -> Option<io::ErrorKind> {
-    self.error.load()
+    self.error.get().copied()
   }
 
   fn completed_from(&self, current: Pointer) -> impl Iterator<Item = Pointer> + '_ {
@@ -90,7 +90,7 @@ impl WriteCompletion {
 
   pub fn wait_until(&self, threshold: Pointer) -> io::Result<()> {
     loop {
-      if let Some(kind) = self.error.load() {
+      if let Some(&kind) = self.error.get() {
         return Err(kind.into());
       }
       let current = self.frontier.load(Ordering::Acquire);
@@ -103,7 +103,7 @@ impl WriteCompletion {
         continue;
       };
       if let Err(err) = batched.wait() {
-        let _ = self.error.compare_exchange(None, Some(err.kind()));
+        let _ = self.error.set(err.kind());
         return Err(err);
       }
       self.completed.insert(ptr);
@@ -137,7 +137,7 @@ pub struct SyncCompletion {
   queue: SegQueue<(SegmentGeneration, FsyncResult)>,
   frontier: AtomicU64,
   completed: SkipSet<SegmentGeneration>,
-  error: AtomicCell<Option<io::ErrorKind>>,
+  error: OnceBox<io::ErrorKind>,
 }
 impl SyncCompletion {
   pub fn new() -> Self {
@@ -145,7 +145,7 @@ impl SyncCompletion {
       queue: SegQueue::new(),
       frontier: AtomicU64::new(0),
       completed: SkipSet::new(),
-      error: AtomicCell::new(None),
+      error: OnceBox::new(),
     }
   }
 
@@ -154,7 +154,7 @@ impl SyncCompletion {
   }
 
   pub fn failover(&self, kind: io::ErrorKind) {
-    let _ = self.error.compare_exchange(None, Some(kind));
+    let _ = self.error.set(kind);
   }
 
   /**
@@ -166,7 +166,7 @@ impl SyncCompletion {
    */
   pub fn wait_until(&self, generation: SegmentGeneration) -> io::Result<()> {
     loop {
-      if let Some(kind) = self.error.load() {
+      if let Some(&kind) = self.error.get() {
         return Err(kind.into());
       }
       let current = self.frontier.load(Ordering::Acquire);
@@ -180,7 +180,7 @@ impl SyncCompletion {
       };
 
       if let Err(err) = pending.wait() {
-        let _ = self.error.compare_exchange(None, Some(err.kind()));
+        let _ = self.error.set(err.kind());
         return Err(err);
       }
       if current == gen {

@@ -4,17 +4,17 @@ use std::time::Duration;
 use std::{
   collections::HashMap,
   sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc, Mutex,
   },
 };
 
-use crossbeam::channel::{unbounded, Sender};
 use lfdb::{Engine, EngineBuilder, Error, VecRef};
 use log::Log;
 use rand::rngs::StdRng;
 use rand::{rng, seq::IteratorRandom};
 use rand::{Rng, SeedableRng};
+use rayon::ThreadPoolBuilder;
 use tempfile::{tempdir_in, TempDir};
 
 struct TestLogger;
@@ -485,38 +485,25 @@ fn test_btree_node_split_and_recovery() {
     let engine = Arc::new(build_engine(&dir));
     create_table(&engine, TEST_TABLE);
     let thread_count = 1000;
-    let (task_tx, task_rx) =
-      crossbeam::channel::unbounded::<(usize, crossbeam::channel::Sender<()>)>();
+    let pool = ThreadPoolBuilder::new()
+      .num_threads(thread_count)
+      .build()
+      .unwrap();
 
-    let mut workers = Vec::new();
-    for _ in 0..thread_count {
-      let rx = task_rx.clone();
-      let e = engine.clone();
-      workers.push(thread::spawn(move || {
-        while let Ok((i, done)) = rx.recv() {
-          let mut cursor = e.new_tx().unwrap();
+    let rng = &mut rng();
+    pool.in_place_scope(|s| {
+      for i in (0..key_count).choose_multiple(rng, key_count) {
+        let engine = &engine;
+        s.spawn(move |_| {
+          let mut cursor = engine.new_tx().unwrap();
           let table = cursor.table(TEST_TABLE).unwrap();
           let key = format!("key-{:06}", i).into_bytes();
           let value = format!("val-{:06}", i).into_bytes();
           table.insert(key, value).unwrap();
           cursor.commit().unwrap();
-          done.send(()).unwrap();
-        }
-      }));
-    }
-
-    let rng = &mut rng();
-    let mut completions = Vec::with_capacity(key_count);
-    for i in (0..key_count).choose_multiple(rng, key_count) {
-      let (done_tx, done_rx) = crossbeam::channel::unbounded();
-      task_tx.send((i, done_tx)).unwrap();
-      completions.push(done_rx);
-    }
-    completions.into_iter().for_each(|r| r.recv().unwrap());
-    drop(task_tx);
-    for w in workers {
-      w.join().expect("worker panicked");
-    }
+        });
+      }
+    });
 
     // scan all and verify order + completeness
     let tx = engine.new_tx().unwrap();
@@ -619,19 +606,20 @@ fn crash_writer() {
 
   let key_count: usize = 30_000;
   let thread_count = 1000;
-  let (task_tx, task_rx) =
-    crossbeam::channel::unbounded::<(usize, crossbeam::channel::Sender<()>)>();
-  let engine = Arc::new(engine);
-  let table_names = Arc::new(table_names);
+  let pool = ThreadPoolBuilder::new()
+    .num_threads(thread_count)
+    .build()
+    .unwrap();
+  let committed = AtomicUsize::new(0);
 
-  for _ in 0..thread_count {
-    let rx = task_rx.clone();
-    let e = engine.clone();
-    let names = table_names.clone();
-    thread::spawn(move || {
-      while let Ok((i, done)) = rx.recv() {
-        let table_name = &names[i % names.len()];
-        let mut cursor = e.new_tx().unwrap();
+  pool.in_place_scope(|s| {
+    for i in (0..key_count).choose_multiple(rng, key_count) {
+      let engine = &engine;
+      let table_names = &table_names;
+      let committed = &committed;
+      s.spawn(move |_| {
+        let table_name = &table_names[i % table_names.len()];
+        let mut cursor = engine.new_tx().unwrap();
         let table = cursor.table(table_name).unwrap();
         let key = format!("key-{:06}", i).into_bytes();
         let value = format!("val-{:06}", i).into_bytes();
@@ -640,28 +628,14 @@ fn crash_writer() {
         // output format: table_index:key_index
         let _ = std::io::Write::write_all(
           &mut std::io::stdout().lock(),
-          format!("{:02}:{:06}\n", i % names.len(), i).as_bytes(),
+          format!("{:02}:{:06}\n", i % table_names.len(), i).as_bytes(),
         );
-        let _ = done.send(());
-      }
-    });
-  }
-
-  let mut completions = Vec::new();
-  for i in (0..key_count).choose_multiple(rng, key_count) {
-    let (done_tx, done_rx) = crossbeam::channel::unbounded();
-    task_tx.send((i, done_tx)).unwrap();
-    completions.push(done_rx);
-  }
-
-  let mut c = 0;
-  for done in completions {
-    let _ = done.recv();
-    c += 1;
-    if c == key_count / 2 {
-      std::process::exit(0);
+        if committed.fetch_add(1, Ordering::Relaxed) + 1 == key_count / 2 {
+          std::process::exit(0);
+        }
+      });
     }
-  }
+  });
 }
 
 // Parent process: spawn crash_writer, collect committed keys, verify recovery across 10 tables
@@ -778,33 +752,23 @@ fn test_hard_workload() {
     })
     .choose_multiple(rng, key_count);
 
-  let mut waiting = Vec::with_capacity(key_count);
-  let mut threads = Vec::with_capacity(thread_count);
-  let (tx, rx) = unbounded::<(String, Vec<u8>, Sender<()>)>();
-  for _ in 0..thread_count {
-    let e = engine.clone();
-    let rx = rx.clone();
-    let th = std::thread::spawn(move || {
-      while let Ok((table_name, vec, t)) = rx.recv() {
-        let mut r = e.new_tx().expect("start error");
-        let table = r.table(&table_name).expect("table error");
-        table.insert(vec.clone(), vec).expect("insert error");
+  let pool = ThreadPoolBuilder::new()
+    .num_threads(thread_count)
+    .build()
+    .unwrap();
+  pool.in_place_scope(|s| {
+    for (table_name, key) in &keys {
+      let engine = &engine;
+      s.spawn(move |_| {
+        let mut r = engine.new_tx().expect("start error");
+        let table = r.table(table_name).expect("table error");
+        table
+          .insert(key.clone(), key.clone())
+          .expect("insert error");
         r.commit().expect("commit error");
-        t.send(()).unwrap();
-      }
-    });
-    threads.push(th);
-  }
-
-  for (table_name, key) in &keys {
-    let (t, r) = unbounded();
-    tx.send((table_name.clone(), key.clone(), t)).unwrap();
-    waiting.push(r);
-  }
-
-  waiting.into_iter().for_each(|r| r.recv().unwrap());
-  drop(tx);
-  threads.into_iter().for_each(|h| h.join().unwrap());
+      });
+    }
+  });
 
   // verify each key
   let tx = engine.new_tx().unwrap();
@@ -1732,16 +1696,28 @@ fn test_auto_compaction() {
       .insert(k.clone(), k.clone());
   }
 
-  let mut waiting = Vec::with_capacity(key_count);
-  let mut threads = Vec::with_capacity(thread_count);
-  let (tx, rx) = unbounded::<(String, Op, Sender<()>)>();
-  for _ in 0..thread_count {
-    let e = engine.clone();
-    let rx = rx.clone();
-    let th = std::thread::spawn(move || {
-      while let Ok((table_name, op, t)) = rx.recv() {
-        let mut r = e.new_tx().expect("start error");
-        let table = r.table(&table_name).expect("table error");
+  let pool = ThreadPoolBuilder::new()
+    .num_threads(thread_count)
+    .build()
+    .unwrap();
+  pool.in_place_scope(|s| {
+    for (name, key) in &keys {
+      let op = if rng.random_bool(0.5) {
+        result.get_mut(name).unwrap().remove(key);
+        Op::Remove(key.clone())
+      } else if rng.random_bool(0.5) {
+        Op::Get(key.clone())
+      } else {
+        result
+          .get_mut(name)
+          .unwrap()
+          .insert(key.clone(), key.clone());
+        Op::Insert(key.clone(), key.clone())
+      };
+      let engine = &engine;
+      s.spawn(move |_| {
+        let mut r = engine.new_tx().expect("start error");
+        let table = r.table(name).expect("table error");
 
         match op {
           Op::Insert(k, v) => {
@@ -1756,34 +1732,9 @@ fn test_auto_compaction() {
             r.commit().unwrap();
           }
         }
-
-        t.send(()).unwrap();
-      }
-    });
-    threads.push(th);
-  }
-
-  for (name, key) in &keys {
-    let (t, r) = unbounded();
-    let op = if rng.random_bool(0.5) {
-      result.get_mut(name).unwrap().remove(key);
-      Op::Remove(key.clone())
-    } else if rng.random_bool(0.5) {
-      Op::Get(key.clone())
-    } else {
-      result
-        .get_mut(name)
-        .unwrap()
-        .insert(key.clone(), key.clone());
-      Op::Insert(key.clone(), key.clone())
-    };
-    tx.send((name.clone(), op, t)).unwrap();
-    waiting.push(r);
-  }
-
-  waiting.into_iter().for_each(|r| r.recv().unwrap());
-  drop(tx);
-  threads.into_iter().for_each(|h| h.join().unwrap());
+      });
+    }
+  });
 
   // verify each key
   {

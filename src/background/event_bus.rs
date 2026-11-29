@@ -2,11 +2,11 @@ use std::{
   any::{Any, TypeId},
   collections::HashMap,
   marker::PhantomData,
-  sync::{Arc, OnceLock, Weak},
+  sync::{Arc, Weak},
   thread::{current, Thread},
 };
 
-use crate::utils::MpscQueue;
+use crate::utils::{MpscQueue, OnceBox};
 
 /**
  * Subscriber for events that may be observed by multiple consumers.
@@ -319,12 +319,12 @@ enum EventMsg {
 
 pub struct EventBus {
   queue: MpscQueue<EventMsg>,
-  waker: OnceLock<Thread>,
+  waker: OnceBox<Thread>,
 }
 impl EventBus {
   pub fn new() -> Self {
     let queue = MpscQueue::new();
-    let waker = OnceLock::new();
+    let waker = OnceBox::new();
     Self { queue, waker }
   }
   fn wake(&self) {
