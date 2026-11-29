@@ -1,18 +1,16 @@
 use std::{
   cell::OnceCell,
-  mem::ManuallyDrop,
   path::Path,
   sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
   },
-  thread::JoinHandle,
 };
 
 use criterion::{BenchmarkGroup, SamplingMode, Throughput, measurement::WallTime};
-use crossbeam::channel::{Receiver, Sender, unbounded};
 use rand::{Rng, seq::SliceRandom};
 use rand_distr::{Distribution, Zipf};
+use rayon::{ThreadPool, ThreadPoolBuilder};
 use sysinfo::System;
 
 use crate::BenchmarkDB;
@@ -74,60 +72,29 @@ enum Op {
 }
 
 struct WorkerPool {
-  tx: ManuallyDrop<Sender<Op>>,
-  pending: Arc<AtomicUsize>,
-  done: Receiver<()>,
-  threads: Vec<JoinHandle<()>>,
+  pool: ThreadPool,
+  handler: Box<dyn Fn(Op) + Send + Sync>,
 }
 impl WorkerPool {
-  fn spawn(engine: Arc<dyn BenchmarkDB + Send + Sync>, count: usize) -> Self {
-    let (tx, rx) = unbounded::<Op>();
-    let (done_tx, done) = unbounded();
-    let pending = Arc::new(AtomicUsize::new(0));
-    let threads = (0..count)
-      .map(|_| {
-        let rx = rx.clone();
-        let engine = engine.clone();
-        let done_tx = done_tx.clone();
-        let pending = pending.clone();
-        std::thread::Builder::new()
-          .name("worker".to_string())
-          .spawn(move || {
-            while let Ok(op) = rx.recv() {
-              match op {
-                Op::Get(k) => engine.get(TABLE, &k),
-                Op::Insert(k, v) => engine.insert(TABLE, k, v),
-                Op::Scan(start, end) => engine.scan(TABLE, &start, &end),
-                Op::ReadModifyWrite(k, v) => engine.read_modify_write(TABLE, k, v),
-              }
-              if pending.fetch_sub(1, Ordering::Release) == 1 {
-                done_tx.send(()).unwrap();
-              }
-            }
-          })
-          .unwrap()
-      })
-      .collect();
+  fn new(count: usize, handler: impl Fn(Op) + Send + Sync + 'static) -> Self {
+    let pool = ThreadPoolBuilder::new()
+      .num_threads(count)
+      .thread_name(|_| "worker".to_string())
+      .build()
+      .unwrap();
     Self {
-      tx: ManuallyDrop::new(tx),
-      pending,
-      done,
-      threads,
+      pool,
+      handler: Box::new(handler),
     }
   }
 
-  fn execute(&self, ops: impl ExactSizeIterator<Item = Op>) {
-    self.pending.store(ops.len(), Ordering::Release);
-    for op in ops {
-      self.tx.send(op).unwrap();
-    }
-    self.done.recv().unwrap();
-  }
-}
-impl Drop for WorkerPool {
-  fn drop(&mut self) {
-    unsafe { ManuallyDrop::drop(&mut self.tx) };
-    self.threads.drain(..).for_each(|t| t.join().unwrap());
+  fn execute(&self, ops: impl Iterator<Item = Op>) {
+    self.pool.in_place_scope(|s| {
+      for op in ops {
+        let handler = &self.handler;
+        s.spawn(move |_| handler(op));
+      }
+    });
   }
 }
 
@@ -144,7 +111,16 @@ where
   E: BenchmarkDB + Send + Sync + 'static,
 {
   let engine = Arc::new(E::new(cache_size, dir));
-  let pool = WorkerPool::spawn(engine.clone(), thread_count);
+  let handler = {
+    let engine = engine.clone();
+    move |op| match op {
+      Op::Get(k) => engine.get(TABLE, &k),
+      Op::Insert(k, v) => engine.insert(TABLE, k, v),
+      Op::Scan(start, end) => engine.scan(TABLE, &start, &end),
+      Op::ReadModifyWrite(k, v) => engine.read_modify_write(TABLE, k, v),
+    }
+  };
+  let pool = WorkerPool::new(thread_count, handler);
   (engine, pool)
 }
 

@@ -64,10 +64,10 @@ name = "bench"
 version = "0.0.0"
 dependencies = [
  "criterion",
- "crossbeam",
  "lfdb",
  "rand",
  "rand_distr",
+ "rayon",
  "redb",
  "rocksdb",
  "sled",
@@ -595,6 +595,7 @@ dependencies = [
  "loom",
  "lz4_flex",
  "rand",
+ "rayon",
  "tempfile",
  "thiserror",
  "uuid",
