@@ -1,11 +1,8 @@
-use std::{
-  cell::UnsafeCell,
-  ops::Deref,
-  ptr::NonNull,
-  sync::atomic::{fence, AtomicBool, Ordering},
-};
+use std::{ops::Deref, ptr::NonNull, sync::atomic::Ordering};
 
-use crossbeam::epoch::{pin, unprotected, Atomic, Guard, Owned, Shared};
+use crossbeam_epoch::{pin, unprotected, Atomic, Guard, Owned, Shared};
+
+use super::loom::{fence, AtomicBool, UnsafeCell};
 
 struct Node<T> {
   data: UnsafeCell<Option<T>>,
@@ -13,19 +10,28 @@ struct Node<T> {
   released: AtomicBool,
 }
 impl<T> Node<T> {
-  const fn new(value: T) -> Self {
+  fn new(value: T) -> Self {
     Self {
       data: UnsafeCell::new(Some(value)),
       next: Atomic::null(),
       released: AtomicBool::new(false),
     }
   }
-  const fn dummy() -> Self {
+  fn dummy() -> Self {
     Self {
       data: UnsafeCell::new(None),
       next: Atomic::null(),
       released: AtomicBool::new(true),
     }
+  }
+
+  unsafe fn get_data(&self) -> &T {
+    self.data.with(|v| unsafe { (*v).as_ref().unwrap() })
+  }
+
+  #[cfg(test)]
+  unsafe fn take_data(&self) -> T {
+    self.data.with_mut(|v| unsafe { (*v).take().unwrap() })
   }
 }
 
@@ -101,12 +107,12 @@ impl<T> MsQueue<T> {
     (tail, node)
   }
 
-  #[cfg(all(test, not(loom)))]
+  #[cfg(test)]
   pub fn push(&self, value: T) {
-    unsafe { self.push_then(value) };
+    unsafe { self.push_ref(value) };
   }
 
-  pub unsafe fn push_then(&self, value: T) -> PushGuard<T> {
+  pub unsafe fn push_ref(&self, value: T) -> PushGuard<T> {
     let guard = pin();
     let (mut tail, mut new) = self.ensure_init(value, &guard);
 
@@ -149,26 +155,35 @@ impl<T> MsQueue<T> {
     }
   }
 
-  pub fn pop_then(&self) -> Option<PopGuard<T>> {
+  pub fn pop_until(&self, mut predicate: impl FnMut(&T) -> bool) {
     let guard = pin();
-    let mut head = self.head.load(Ordering::Acquire, &guard);
+
+    while let Some(node) = self.pop_node(&guard) {
+      if predicate(unsafe { node.get_data() }) {
+        return;
+      }
+    }
+  }
+
+  fn pop_node<'g>(&self, guard: &'g Guard) -> Option<&'g Node<T>> {
+    let mut head = self.head.load(Ordering::Acquire, guard);
     if head.is_null() {
       return None;
     }
     loop {
-      let next = unsafe { head.deref() }.next.load(Ordering::Acquire, &guard);
+      let next = unsafe { head.deref() }.next.load(Ordering::Acquire, guard);
       if next.is_null() {
         return None;
       }
 
-      let tail = self.tail.load(Ordering::Relaxed, &guard);
+      let tail = self.tail.load(Ordering::Relaxed, guard);
       if tail == head {
         let _ = self.tail.compare_exchange(
           tail,
           next,
           Ordering::Release,
           Ordering::Relaxed,
-          &guard,
+          guard,
         );
       }
       if let Err(err) = self.head.compare_exchange_weak(
@@ -176,7 +191,7 @@ impl<T> MsQueue<T> {
         next,
         Ordering::Release,
         Ordering::Acquire,
-        &guard,
+        guard,
       ) {
         head = err.current;
         continue;
@@ -184,14 +199,15 @@ impl<T> MsQueue<T> {
 
       let head = head.as_raw();
       unsafe { guard.defer_unchecked(move || drop_node(head)) };
-      return Some(PopGuard::new(unsafe { &*next.as_raw() }, guard));
+      return Some(unsafe { &*next.as_raw() });
     }
   }
 
-  #[cfg(all(test, not(loom)))]
+  #[cfg(test)]
   pub fn pop(&self) -> Option<T> {
-    let guard = self.pop_then()?;
-    Some(unsafe { (*guard.node.as_ref().data.get()).take().unwrap() })
+    let guard = pin();
+    let node = self.pop_node(&guard)?;
+    Some(unsafe { node.take_data() })
   }
 }
 impl<T> Drop for MsQueue<T> {
@@ -228,28 +244,10 @@ impl<T> Drop for PushGuard<T> {
   }
 }
 
-pub struct PopGuard<T> {
-  node: NonNull<Node<T>>,
-  _guard: Guard,
-}
-impl<T> PopGuard<T> {
-  const fn new(data: &Node<T>, _guard: Guard) -> Self {
-    Self {
-      node: NonNull::from_ref(data),
-      _guard,
-    }
-  }
-}
 impl<T> Deref for PushGuard<T> {
   type Target = T;
   fn deref(&self) -> &Self::Target {
-    unsafe { (*self.node.as_ref().data.get()).as_ref().unwrap() }
-  }
-}
-impl<T> Deref for PopGuard<T> {
-  type Target = T;
-  fn deref(&self) -> &Self::Target {
-    unsafe { (*self.node.as_ref().data.get()).as_ref().unwrap() }
+    unsafe { self.node.as_ref().get_data() }
   }
 }
 
@@ -258,4 +256,8 @@ unsafe impl<T: Send + Sync> Sync for MsQueue<T> {}
 
 #[cfg(all(test, not(loom)))]
 #[path = "tests/ms_queue.rs"]
+mod tests;
+
+#[cfg(all(test, loom))]
+#[path = "tests/ms_queue_loom.rs"]
 mod tests;

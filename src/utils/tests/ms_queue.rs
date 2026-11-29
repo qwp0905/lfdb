@@ -84,3 +84,37 @@ fn test_drop_releases_each_remaining_value_once() {
     assert!(drops.iter().all(|count| count.get() == 1));
   }
 }
+
+#[test]
+fn test_pop_until_stops_at_first_match() {
+  let queue = MsQueue::new();
+  for i in 0..5 {
+    queue.push(i);
+  }
+
+  let mut seen = Vec::new();
+  queue.pop_until(|&value| {
+    seen.push(value);
+    value == 2
+  });
+  assert_eq!(seen, [0, 1, 2]);
+  assert_eq!(queue.pop(), Some(3));
+  assert_eq!(queue.pop(), Some(4));
+  assert_eq!(queue.pop(), None);
+}
+
+#[test]
+fn test_pop_until_drains_without_match() {
+  let queue = MsQueue::new();
+  for i in 0..3 {
+    queue.push(i);
+  }
+
+  let mut seen = Vec::new();
+  queue.pop_until(|&value| {
+    seen.push(value);
+    false
+  });
+  assert_eq!(seen, [0, 1, 2]);
+  assert_eq!(queue.pop(), None);
+}
