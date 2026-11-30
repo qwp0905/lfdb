@@ -6,14 +6,17 @@ use std::{
 };
 
 use crossbeam_utils::Backoff;
+use hashbrown::Equivalent;
 
-use super::{CacheNode, Evicted, GetOrEvicted, ShrinkSet};
+use super::{CacheNode, Evicted, GetOrEvicted};
 use crate::{
-  background::ThreadParker,
+  background::{OnceParker, ThreadParker},
+  cache::ShrinkTable,
   disk::Pointer,
   table::TableId,
   utils::{
-    ChunkQueue, ExclusivePin, ExclusiveToken, OffsetBitmap, SharedToken, ShortenedMutex,
+    ChunkQueue, ExclusivePin, ExclusiveToken, OffsetBitmap, SBox, SharedToken,
+    ShortenedMutex,
   },
 };
 
@@ -23,9 +26,44 @@ pub type BlockId = usize;
 
 const U32_MASK: u64 = u32::MAX as u64;
 
+struct BlockingSet(ShrinkTable<(Key, Option<SBox<OnceParker>>)>);
+impl BlockingSet {
+  const fn new() -> Self {
+    Self(ShrinkTable::new())
+  }
+
+  fn has(&self, key: &Key, hash: u64) -> bool {
+    let eq = |(k, _): &(Key, _)| key.equivalent(k);
+    self.0.find(hash, eq).is_some()
+  }
+  fn get_parker(&mut self, key: &Key, hash: u64) -> Option<SBox<OnceParker>> {
+    let eq = |(k, _): &(Key, _)| key.equivalent(k);
+    let (_, parker) = self.0.find_mut(hash, eq)?;
+    Some(parker.get_or_insert_default().clone())
+  }
+  fn resolve(
+    &mut self,
+    key: &Key,
+    hash: u64,
+    hasher: &RandomState,
+  ) -> Option<SBox<OnceParker>> {
+    let eq = |(k, _): &(Key, _)| key.equivalent(k);
+    let hasher = |(k, _): &(Key, _)| hasher.hash_one(k);
+    let Some((_, Some(parker))) = self.0.remove_and_shrink(hash, eq, hasher) else {
+      return None;
+    };
+    Some(parker)
+  }
+
+  fn insert(&mut self, key: Key, hash: u64, hasher: &RandomState) {
+    let hasher = |(k, _): &(Key, _)| hasher.hash_one(k);
+    self.0.insert_unique(hash, (key, None), hasher);
+  }
+}
+
 struct Shard {
   node: CacheNode<Key, BlockId>,
-  eviction: ShrinkSet<Key>, // evicting pointers
+  blocked: BlockingSet,
   allocated: BlockId,
 
   /**
@@ -45,10 +83,9 @@ struct Shard {
  * Holds exclusive control over a cache slot while a new mapping is installed.
  *
  * The new logical key is reserved in the mapping table but must not be readable
- * until its page has been loaded, so it is treated as in-eviction until commit.
- * If an old key was evicted, the guard also owns the old slot's exclusive pin,
- * preventing readers or another eviction from using that slot during the
- * transition.
+ * until its page has been loaded, so it stays blocked until commit along with
+ * the evicted key, and only this guard unblocks them. The slot's exclusive pin
+ * keeps checkpoint flushes and other evictions off the slot meanwhile.
  *
  * Call `commit` after the caller has populated the cache slot for the new key.
  * Dropping without commit rolls the mapping back and returns the slot to the
@@ -89,18 +126,28 @@ impl<'a> EvictionGuard<'a> {
     self.evicted.is_some()
   }
   /**
-   * Committing means the cache slot has been populated for the new key and is
-   * now readable. Downgrade the exclusive slot ownership to shared ownership so
-   * the caller can continue with read access while other readers are allowed in.
+   * The pin is downgraded before the new key is unblocked, so a waiter woken by
+   * the unblock always finds the slot shareable.
    */
   pub fn commit(mut self) -> MappingToken<'a> {
     let token = unsafe { ManuallyDrop::take(&mut self.token) }.downgrade();
-    {
+    let (current, evicted) = {
       let mut guard = self.selected.shard.l();
-      if let Some((k, h)) = self.evicted {
-        guard.eviction.remove(h, &k, self.hasher);
-      }
+      let current = guard
+        .blocked
+        .resolve(&self.new_key, self.selected.hash, self.hasher);
+      let evicted = self
+        .evicted
+        .and_then(|(k, h)| guard.blocked.resolve(&k, h, self.hasher));
+      (current, evicted)
     };
+
+    if let Some(blocked) = current {
+      blocked.wake_all();
+    }
+    if let Some(blocked) = evicted {
+      blocked.wake_all();
+    }
     let parker = self.selected.parker;
     let _ = ManuallyDrop::new(self);
     MappingToken::new(token, parker)
@@ -108,12 +155,15 @@ impl<'a> EvictionGuard<'a> {
 }
 impl<'a> Drop for EvictionGuard<'a> {
   fn drop(&mut self) {
+    let token = unsafe { ManuallyDrop::take(&mut self.token) };
     let mut guard = self.selected.shard.l();
-    if let Some((k, h)) = self.evicted {
-      guard.eviction.remove(h, &k, self.hasher);
-    }
+    let current = guard
+      .blocked
+      .resolve(&self.new_key, self.selected.hash, self.hasher);
+    let evicted = self
+      .evicted
+      .and_then(|(k, h)| guard.blocked.resolve(&k, h, self.hasher));
 
-    // rollback
     match self.evicted {
       Some((k, h)) => {
         guard.aborted.insert(k, (self.block_id, h));
@@ -124,8 +174,15 @@ impl<'a> Drop for EvictionGuard<'a> {
       .node
       .remove(&self.new_key, self.selected.hash, self.hasher)
       .unwrap_or_else(|| unreachable!());
-    // No ownership claimed — block is immediately available for eviction.
-    unsafe { ManuallyDrop::drop(&mut self.token) };
+    drop(token);
+    drop(guard);
+    if let Some(blocked) = current {
+      blocked.wake_all();
+    }
+    if let Some(blocked) = evicted {
+      blocked.wake_all();
+    }
+
     self.selected.parker.wake_once();
   }
 }
@@ -164,18 +221,27 @@ impl<'a> Drop for MappingToken<'a> {
   }
 }
 
+enum MaybeAcquired<'a> {
+  Acquired(Acquired<'a>),
+  Failed(SBox<OnceParker>),
+}
+
 /**
  * Sharded logical-block to cache-slot mapping table.
  *
  * This type does not store cached pages themselves. It maps a logical disk
  * address `(TableId, Pointer)` to a cache `BlockId` and drives the eviction
- * protocol when a miss needs a slot. The actual cached blocks and their pins are
- * owned outside this table; callers provide access to those pins through
- * callbacks.
+ * protocol when a miss needs a slot. The cached blocks are owned outside this
+ * table, while the pin guarding each slot is owned here.
  */
 pub struct MappingTable {
   shards: Box<[Mutex<Shard>]>,
   offsets: Box<[BlockId]>,
+  /**
+   * Only the one waiter representing a blocked key parks here, and the rest of
+   * that key's waiters park on its entry in `blocked`. No one else can install
+   * the key, so a woken waiter never ends in a hit and every slot wake is claimed.
+   */
   parkers: Box<[ThreadParker]>,
   pins: Box<[ExclusivePin]>,
   hasher: RandomState,
@@ -190,7 +256,7 @@ impl MappingTable {
     for i in 0..shard_count {
       let shard = Shard {
         node: CacheNode::new(cap_per_shard),
-        eviction: ShrinkSet::new(),
+        blocked: BlockingSet::new(),
         allocated: 0,
         free: ChunkQueue::new(),
         aborted: BTreeMap::new(),
@@ -223,48 +289,78 @@ impl MappingTable {
     }
   }
 
+  fn try_acquire_or_block<'a>(
+    &'a self,
+    selected: SelectedShard<'a>,
+    key: Key,
+  ) -> Option<MaybeAcquired<'a>> {
+    let hasher = &self.hasher;
+    let try_evict = |bid: &BlockId| self.pins[*bid].try_exclusive();
+
+    let mut shard = selected.shard.l();
+    if let Some(parker) = shard.blocked.get_parker(&key, selected.hash) {
+      return Some(MaybeAcquired::Failed(parker));
+    }
+
+    let Ok(result) = shard
+      .node
+      .get_or_evict(&key, selected.hash, hasher, try_evict)
+    else {
+      shard.blocked.insert(key, selected.hash, &self.hasher);
+      return None;
+    };
+    let evicted = match result {
+      GetOrEvicted::Hit(&bid) => {
+        let token = self.pins[bid]
+          .try_shared()
+          .expect("an installing key is blocked");
+        return Some(MaybeAcquired::Acquired(Acquired::Hit(
+          bid,
+          MappingToken::new(token, selected.parker),
+        )));
+      }
+      GetOrEvicted::Evicted(evicted) => evicted,
+    };
+    if let Some(evicted) = self.handle_reserved(evicted, key, &mut shard, selected) {
+      return Some(MaybeAcquired::Acquired(evicted));
+    };
+
+    shard.blocked.insert(key, selected.hash, &self.hasher);
+    None
+  }
+
   fn try_acquire_once<'a>(
     &'a self,
     selected: SelectedShard<'a>,
     key: Key,
   ) -> Option<Acquired<'a>> {
     let hasher = &self.hasher;
-    let backoff = Backoff::new();
     let try_evict = |bid: &BlockId| self.pins[*bid].try_exclusive();
-    loop {
-      let mut shard = selected.shard.l();
-      if shard.eviction.contains(selected.hash, &key) {
-        drop(shard);
-        backoff.snooze();
-        continue;
-      }
 
-      let Ok(result) = shard
-        .node
-        .get_or_evict(&key, selected.hash, hasher, try_evict)
-      else {
-        return None;
-      };
-      let evicted = match result {
-        GetOrEvicted::Hit(&bid) => {
-          if let Some(token) = self.pins[bid].try_shared() {
-            return Some(Acquired::Hit(
-              bid,
-              MappingToken::new(token, selected.parker),
-            ));
-          }
-          drop(shard);
-          backoff.snooze();
-          continue;
-        }
-        GetOrEvicted::Evicted(evicted) => evicted,
-      };
-
-      if let Some(acquired) = self.handle_reserved(evicted, key, shard, selected) {
-        return Some(acquired);
-      };
-      backoff.snooze();
+    let mut shard = selected.shard.l();
+    if shard.blocked.has(&key, selected.hash) {
+      return None;
     }
+
+    let Ok(result) = shard
+      .node
+      .get_or_evict(&key, selected.hash, hasher, try_evict)
+    else {
+      return None;
+    };
+    let evicted = match result {
+      GetOrEvicted::Hit(&bid) => {
+        let token = self.pins[bid]
+          .try_shared()
+          .expect("an installing key is blocked");
+        return Some(Acquired::Hit(
+          bid,
+          MappingToken::new(token, selected.parker),
+        ));
+      }
+      GetOrEvicted::Evicted(evicted) => evicted,
+    };
+    self.handle_reserved(evicted, key, &mut shard, selected)
   }
 
   pub fn try_pin(&self, block_id: BlockId) -> Option<MappingToken<'_>> {
@@ -304,21 +400,43 @@ impl MappingTable {
         };
         backoff.snooze();
       }
-      if let Some(acquired) = selected
-        .parker
-        .park_or_cancel(|| self.try_acquire_once(selected, key))
-      {
-        return acquired;
-      }
+
       backoff.reset();
+      if let Some(maybe_acquired) = selected
+        .parker
+        .park_or_cancel(|| self.try_acquire_or_block(selected, key))
+      {
+        match maybe_acquired {
+          MaybeAcquired::Acquired(acquired) => return acquired,
+          // Parked only after the shard parker is canceled: a waker left queued there
+          // could absorb the slot wake that this key's owner is waiting for.
+          MaybeAcquired::Failed(parker) => parker.park(),
+        }
+        continue;
+      };
+
+      if let Some(parker) = self.resolve_blocked(selected, &key) {
+        parker.wake_all();
+      };
     }
+  }
+  fn resolve_blocked<'a>(
+    &'a self,
+    selected: SelectedShard<'a>,
+    key: &Key,
+  ) -> Option<SBox<OnceParker>> {
+    selected
+      .shard
+      .l()
+      .blocked
+      .resolve(key, selected.hash, &self.hasher)
   }
 
   fn handle_reserved<'a>(
     &'a self,
     mut evicted: Evicted<Key, BlockId, ExclusiveToken<'a>>,
     key: Key,
-    mut shard: MutexGuard<'a, Shard>,
+    shard: &mut MutexGuard<'a, Shard>,
     selected: SelectedShard<'a>,
   ) -> Option<Acquired<'a>> {
     let toward = evicted.toward();
@@ -343,9 +461,8 @@ impl MappingTable {
       shard
         .node
         .insert_to(key, selected.hash, bid, &self.hasher, toward);
-      shard
-        .eviction
-        .insert_unchecked(evicted, evicted_hash, &self.hasher);
+      shard.blocked.insert(evicted, evicted_hash, &self.hasher);
+      shard.blocked.insert(key, selected.hash, &self.hasher);
       return Some(Acquired::Evicted(EvictionGuard::new(
         Some((evicted, evicted_hash)),
         bid,
@@ -374,6 +491,7 @@ impl MappingTable {
 
     let Some((evicted, evicted_hash)) = evicted else {
       let token = self.pins[bid].try_exclusive().unwrap();
+      shard.blocked.insert(key, selected.hash, &self.hasher);
       return Some(Acquired::Evicted(EvictionGuard::new(
         None,
         bid,
@@ -385,9 +503,8 @@ impl MappingTable {
     };
 
     if let Some(token) = self.pins[bid].try_exclusive() {
-      shard
-        .eviction
-        .insert_unchecked(evicted, evicted_hash, &self.hasher);
+      shard.blocked.insert(evicted, evicted_hash, &self.hasher);
+      shard.blocked.insert(key, selected.hash, &self.hasher);
       return Some(Acquired::Evicted(EvictionGuard::new(
         Some((evicted, evicted_hash)),
         bid,

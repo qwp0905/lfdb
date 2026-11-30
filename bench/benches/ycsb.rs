@@ -29,6 +29,7 @@ fn thread_count() -> usize {
     .unwrap_or(THREADS)
 }
 const DEFAULT_MEASURE_TIME: Duration = Duration::from_secs(300);
+const DEFAULT_SAMPLE_SIZE: usize = 10;
 
 fn cache_size() -> usize {
   std::env::var("YCSB_CACHE_SIZE")
@@ -49,8 +50,7 @@ fn bench_ycsb_a(c: &mut Criterion) {
   #[cfg(feature = "lfdb")]
   {
     let dir = TempDir::new_in("..").expect("dir failed.");
-    let mut group = c.benchmark_group(format!("lfdb/{group_name}"));
-    group.measurement_time(DEFAULT_MEASURE_TIME);
+    let group = c.benchmark_group(format!("lfdb/{group_name}"));
     scenarios::ycsb::workload_a::<lfdb::Engine>(
       dir.path(),
       cache_size(),
@@ -64,8 +64,7 @@ fn bench_ycsb_a(c: &mut Criterion) {
   #[cfg(feature = "redb")]
   {
     let dir = TempDir::new_in("..").expect("dir failed.");
-    let mut group = c.benchmark_group(format!("redb/{group_name}"));
-    group.measurement_time(DEFAULT_MEASURE_TIME);
+    let group = c.benchmark_group(format!("redb/{group_name}"));
     scenarios::ycsb::workload_a::<redb::Database>(
       dir.path(),
       cache_size(),
@@ -79,8 +78,7 @@ fn bench_ycsb_a(c: &mut Criterion) {
   #[cfg(feature = "rocksdb")]
   {
     let dir = TempDir::new_in("..").expect("dir failed.");
-    let mut group = c.benchmark_group(format!("rocksdb/{group_name}"));
-    group.measurement_time(DEFAULT_MEASURE_TIME);
+    let group = c.benchmark_group(format!("rocksdb/{group_name}"));
     scenarios::ycsb::workload_a::<bench::engines::rocksdb::Engine>(
       dir.path(),
       cache_size(),
@@ -94,8 +92,7 @@ fn bench_ycsb_a(c: &mut Criterion) {
   #[cfg(feature = "sled")]
   {
     let dir = TempDir::new_in("..").expect("dir failed.");
-    let mut group = c.benchmark_group(format!("sled/{group_name}"));
-    group.measurement_time(DEFAULT_MEASURE_TIME);
+    let group = c.benchmark_group(format!("sled/{group_name}"));
     scenarios::ycsb::workload_a::<sled::Db>(
       dir.path(),
       cache_size(),
@@ -117,8 +114,7 @@ fn bench_ycsb_b(c: &mut Criterion) {
   #[cfg(feature = "lfdb")]
   {
     let dir = TempDir::new_in("..").expect("dir failed.");
-    let mut group = c.benchmark_group(format!("lfdb/{group_name}"));
-    group.measurement_time(DEFAULT_MEASURE_TIME);
+    let group = c.benchmark_group(format!("lfdb/{group_name}"));
     scenarios::ycsb::workload_b::<lfdb::Engine>(
       dir.path(),
       cache_size(),
@@ -132,8 +128,7 @@ fn bench_ycsb_b(c: &mut Criterion) {
   #[cfg(feature = "redb")]
   {
     let dir = TempDir::new_in("..").expect("dir failed.");
-    let mut group = c.benchmark_group(format!("redb/{group_name}"));
-    group.measurement_time(DEFAULT_MEASURE_TIME);
+    let group = c.benchmark_group(format!("redb/{group_name}"));
     scenarios::ycsb::workload_b::<redb::Database>(
       dir.path(),
       cache_size(),
@@ -147,8 +142,7 @@ fn bench_ycsb_b(c: &mut Criterion) {
   #[cfg(feature = "rocksdb")]
   {
     let dir = TempDir::new_in("..").expect("dir failed.");
-    let mut group = c.benchmark_group(format!("rocksdb/{group_name}"));
-    group.measurement_time(DEFAULT_MEASURE_TIME);
+    let group = c.benchmark_group(format!("rocksdb/{group_name}"));
     scenarios::ycsb::workload_b::<bench::engines::rocksdb::Engine>(
       dir.path(),
       cache_size(),
@@ -162,8 +156,7 @@ fn bench_ycsb_b(c: &mut Criterion) {
   #[cfg(feature = "sled")]
   {
     let dir = TempDir::new_in("..").expect("dir failed.");
-    let mut group = c.benchmark_group(format!("sled/{group_name}"));
-    group.measurement_time(DEFAULT_MEASURE_TIME);
+    let group = c.benchmark_group(format!("sled/{group_name}"));
     scenarios::ycsb::workload_b::<sled::Db>(
       dir.path(),
       cache_size(),
@@ -185,8 +178,7 @@ fn bench_ycsb_d(c: &mut Criterion) {
   #[cfg(feature = "lfdb")]
   {
     let dir = TempDir::new_in("..").expect("dir failed.");
-    let mut group = c.benchmark_group(format!("lfdb/{group_name}"));
-    group.measurement_time(DEFAULT_MEASURE_TIME);
+    let group = c.benchmark_group(format!("lfdb/{group_name}"));
     scenarios::ycsb::workload_d::<lfdb::Engine>(
       dir.path(),
       cache_size(),
@@ -200,8 +192,7 @@ fn bench_ycsb_d(c: &mut Criterion) {
   #[cfg(feature = "redb")]
   {
     let dir = TempDir::new_in("..").expect("dir failed.");
-    let mut group = c.benchmark_group(format!("redb/{group_name}"));
-    group.measurement_time(DEFAULT_MEASURE_TIME);
+    let group = c.benchmark_group(format!("redb/{group_name}"));
     scenarios::ycsb::workload_d::<redb::Database>(
       dir.path(),
       cache_size(),
@@ -215,8 +206,7 @@ fn bench_ycsb_d(c: &mut Criterion) {
   #[cfg(feature = "rocksdb")]
   {
     let dir = TempDir::new_in("..").expect("dir failed.");
-    let mut group = c.benchmark_group(format!("rocksdb/{group_name}"));
-    group.measurement_time(DEFAULT_MEASURE_TIME);
+    let group = c.benchmark_group(format!("rocksdb/{group_name}"));
     scenarios::ycsb::workload_d::<bench::engines::rocksdb::Engine>(
       dir.path(),
       cache_size(),
@@ -230,8 +220,7 @@ fn bench_ycsb_d(c: &mut Criterion) {
   #[cfg(feature = "sled")]
   {
     let dir = TempDir::new_in("..").expect("dir failed.");
-    let mut group = c.benchmark_group(format!("sled/{group_name}"));
-    group.measurement_time(DEFAULT_MEASURE_TIME);
+    let group = c.benchmark_group(format!("sled/{group_name}"));
     scenarios::ycsb::workload_d::<sled::Db>(
       dir.path(),
       cache_size(),
@@ -253,8 +242,7 @@ fn bench_ycsb_e(c: &mut Criterion) {
   #[cfg(feature = "lfdb")]
   {
     let dir = TempDir::new_in("..").expect("dir failed.");
-    let mut group = c.benchmark_group(format!("lfdb/{group_name}"));
-    group.measurement_time(DEFAULT_MEASURE_TIME);
+    let group = c.benchmark_group(format!("lfdb/{group_name}"));
     scenarios::ycsb::workload_e::<lfdb::Engine>(
       dir.path(),
       cache_size(),
@@ -268,8 +256,7 @@ fn bench_ycsb_e(c: &mut Criterion) {
   #[cfg(feature = "redb")]
   {
     let dir = TempDir::new_in("..").expect("dir failed.");
-    let mut group = c.benchmark_group(format!("redb/{group_name}"));
-    group.measurement_time(DEFAULT_MEASURE_TIME);
+    let group = c.benchmark_group(format!("redb/{group_name}"));
     scenarios::ycsb::workload_e::<redb::Database>(
       dir.path(),
       cache_size(),
@@ -283,8 +270,7 @@ fn bench_ycsb_e(c: &mut Criterion) {
   #[cfg(feature = "rocksdb")]
   {
     let dir = TempDir::new_in("..").expect("dir failed.");
-    let mut group = c.benchmark_group(format!("rocksdb/{group_name}"));
-    group.measurement_time(DEFAULT_MEASURE_TIME);
+    let group = c.benchmark_group(format!("rocksdb/{group_name}"));
     scenarios::ycsb::workload_e::<bench::engines::rocksdb::Engine>(
       dir.path(),
       cache_size(),
@@ -298,8 +284,7 @@ fn bench_ycsb_e(c: &mut Criterion) {
   #[cfg(feature = "sled")]
   {
     let dir = TempDir::new_in("..").expect("dir failed.");
-    let mut group = c.benchmark_group(format!("sled/{group_name}"));
-    group.measurement_time(DEFAULT_MEASURE_TIME);
+    let group = c.benchmark_group(format!("sled/{group_name}"));
     scenarios::ycsb::workload_e::<sled::Db>(
       dir.path(),
       cache_size(),
@@ -321,8 +306,7 @@ fn bench_ycsb_f(c: &mut Criterion) {
   #[cfg(feature = "lfdb")]
   {
     let dir = TempDir::new_in("..").expect("dir failed.");
-    let mut group = c.benchmark_group(format!("lfdb/{group_name}"));
-    group.measurement_time(DEFAULT_MEASURE_TIME);
+    let group = c.benchmark_group(format!("lfdb/{group_name}"));
     scenarios::ycsb::workload_f::<lfdb::Engine>(
       dir.path(),
       cache_size(),
@@ -336,8 +320,7 @@ fn bench_ycsb_f(c: &mut Criterion) {
   #[cfg(feature = "redb")]
   {
     let dir = TempDir::new_in("..").expect("dir failed.");
-    let mut group = c.benchmark_group(format!("redb/{group_name}"));
-    group.measurement_time(DEFAULT_MEASURE_TIME);
+    let group = c.benchmark_group(format!("redb/{group_name}"));
     scenarios::ycsb::workload_f::<redb::Database>(
       dir.path(),
       cache_size(),
@@ -351,8 +334,7 @@ fn bench_ycsb_f(c: &mut Criterion) {
   #[cfg(feature = "rocksdb")]
   {
     let dir = TempDir::new_in("..").expect("dir failed.");
-    let mut group = c.benchmark_group(format!("rocksdb/{group_name}"));
-    group.measurement_time(DEFAULT_MEASURE_TIME);
+    let group = c.benchmark_group(format!("rocksdb/{group_name}"));
     scenarios::ycsb::workload_f::<bench::engines::rocksdb::Engine>(
       dir.path(),
       cache_size(),
@@ -366,8 +348,7 @@ fn bench_ycsb_f(c: &mut Criterion) {
   #[cfg(feature = "sled")]
   {
     let dir = TempDir::new_in("..").expect("dir failed.");
-    let mut group = c.benchmark_group(format!("sled/{group_name}"));
-    group.measurement_time(DEFAULT_MEASURE_TIME);
+    let group = c.benchmark_group(format!("sled/{group_name}"));
     scenarios::ycsb::workload_f::<sled::Db>(
       dir.path(),
       cache_size(),
@@ -380,11 +361,10 @@ fn bench_ycsb_f(c: &mut Criterion) {
 }
 
 criterion_group!(
-  ycsb,
-  bench_ycsb_a,
-  bench_ycsb_b,
-  bench_ycsb_d,
-  bench_ycsb_e,
-  bench_ycsb_f
+  name = ycsb;
+  config = Criterion::default()
+    .sample_size(DEFAULT_SAMPLE_SIZE)
+    .measurement_time(DEFAULT_MEASURE_TIME);
+  targets = bench_ycsb_a, bench_ycsb_b, bench_ycsb_d, bench_ycsb_e, bench_ycsb_f
 );
 criterion_main!(ycsb);

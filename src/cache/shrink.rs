@@ -15,6 +15,9 @@ impl<T> ShrinkTable<T> {
   pub fn find(&self, hash: u64, eq: impl FnMut(&T) -> bool) -> Option<&T> {
     self.0.find(hash, eq)
   }
+  pub fn find_mut(&mut self, hash: u64, eq: impl FnMut(&T) -> bool) -> Option<&mut T> {
+    self.0.find_mut(hash, eq)
+  }
 
   pub fn find_entry(
     &mut self,
@@ -73,50 +76,6 @@ impl<T> ShrinkTable<T> {
 
   fn iter(&self) -> hash_table::Iter<'_, T> {
     self.0.iter()
-  }
-}
-
-pub struct ShrinkSet<K>(ShrinkTable<K>);
-impl<K> ShrinkSet<K> {
-  const fn equivalent<'a, Q: ?Sized + Equivalent<K>>(
-    key: &'a Q,
-  ) -> impl Fn(&K) -> bool + 'a {
-    |k| key.equivalent(k)
-  }
-  const fn make_hasher<'a, S: BuildHasher>(build_hasher: &'a S) -> impl Fn(&K) -> u64 + 'a
-  where
-    K: Hash,
-  {
-    |k| build_hasher.hash_one(k)
-  }
-
-  pub const fn new() -> Self {
-    Self(ShrinkTable::new())
-  }
-  pub fn contains<Q>(&self, hash: u64, key: &Q) -> bool
-  where
-    Q: Equivalent<K> + ?Sized,
-  {
-    let eq = Self::equivalent(key);
-    self.0.find(hash, eq).is_some()
-  }
-  pub fn insert_unchecked<S>(&mut self, key: K, hash: u64, hasher: &S)
-  where
-    K: Hash,
-    S: BuildHasher,
-  {
-    let hasher = Self::make_hasher(hasher);
-    self.0.insert_unique(hash, key, hasher);
-  }
-  pub fn remove<Q, S>(&mut self, hash: u64, key: &Q, hasher: &S) -> bool
-  where
-    Q: Equivalent<K> + ?Sized,
-    K: Hash,
-    S: BuildHasher,
-  {
-    let eq = Self::equivalent(key);
-    let hasher = Self::make_hasher(hasher);
-    self.0.remove_and_shrink(hash, eq, hasher).is_some()
   }
 }
 
