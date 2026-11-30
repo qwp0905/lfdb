@@ -10,7 +10,7 @@ pub use std::sync::atomic::{
   fence, AtomicBool, AtomicPtr, AtomicU32, AtomicU8, AtomicUsize,
 };
 #[cfg(not(loom))]
-pub use std::{hint::spin_loop, thread, thread_local};
+pub use std::{thread, thread_local};
 
 #[cfg(loom)]
 pub use ::loom::cell::UnsafeCell;
@@ -19,7 +19,7 @@ pub use ::loom::sync::atomic::{
   fence, AtomicBool, AtomicPtr, AtomicU32, AtomicU8, AtomicUsize,
 };
 #[cfg(loom)]
-pub use ::loom::{hint::spin_loop, thread, thread_local};
+pub use ::loom::{thread, thread_local};
 
 #[cfg(not(loom))]
 pub struct UnsafeCell<T>(std::cell::UnsafeCell<T>);
