@@ -1,13 +1,13 @@
-use std::{mem::forget, sync::Arc};
+use std::sync::Arc;
 
 use crossbeam_skiplist::{map::Entry, SkipMap};
 
 use super::{TableFormatVersion, TableId, TableMetadata, TableName};
 use crate::{
+  background::{RundownGuard, RundownProtection},
   disk::{BlockIOHandle, FreeList},
   page::PAGE_SIZE,
   table::TableNameRef,
-  utils::{ExclusivePin, SharedToken},
   wal::TxId,
   Result,
 };
@@ -28,9 +28,9 @@ pub struct TableHandle {
   disk: BlockIOHandle<PAGE_SIZE>,
   free_list: FreeList,
   /**
-   * pin to protect background mutation (eg. compaction / gc) from drop
+   * To protect background mutation (eg. compaction / gc) from drop
    */
-  pin: ExclusivePin,
+  protection: RundownProtection,
 
   /**
    * local guard for detect write conflict per each key.
@@ -45,7 +45,7 @@ impl TableHandle {
       version: metadata.get_version(),
       disk,
       free_list: FreeList::new(),
-      pin: ExclusivePin::new(),
+      protection: RundownProtection::new(),
       conflict_set: SkipMap::new(),
     }
   }
@@ -79,7 +79,7 @@ impl TableHandle {
    */
   #[inline]
   pub fn try_close(&self) -> bool {
-    self.pin.is_exclusive() || self.pin.try_exclusive().map(forget).is_some()
+    self.protection.is_closed() || self.protection.try_close()
   }
 
   #[inline]
@@ -104,8 +104,8 @@ impl TableHandle {
   pub fn is_reserved(&self, key: &[u8]) -> bool {
     self.conflict_set.contains_key(key)
   }
-  pub fn try_pin(self: &Arc<Self>) -> Option<SharedToken<'_>> {
-    self.pin.try_shared()
+  pub fn try_pin(&self) -> Option<RundownGuard<'_>> {
+    self.protection.protect()
   }
 }
 
