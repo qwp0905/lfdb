@@ -31,16 +31,31 @@ impl Outcome {
 }
 
 /**
- * A broken rollback leaves the acquire spinning, and a spinning thread cannot be
- * stopped, so the wait is bounded to report a failure instead of hanging.
+ * A lost wake leaves the acquire waiting forever, and a waiting thread cannot be
+ * stopped, so it runs apart and is awaited with a bound to report a failure
+ * instead of hanging.
  */
-fn acquire_within(table: &Arc<MappingTable>, pointer: Pointer) -> Outcome {
+fn spawn_acquire(table: &Arc<MappingTable>, pointer: Pointer) -> mpsc::Receiver<Outcome> {
   let (tx, rx) = mpsc::channel();
   let table = table.clone();
   thread::spawn(move || {
     let _ = tx.send(Outcome::commit(table.acquire(TABLE, pointer)));
   });
-  rx.recv_timeout(TIMEOUT).expect("acquire did not finish")
+  rx
+}
+
+fn finished(waiter: &mpsc::Receiver<Outcome>) -> Outcome {
+  waiter
+    .recv_timeout(TIMEOUT)
+    .expect("acquire did not finish")
+}
+
+fn is_waiting(waiter: &mpsc::Receiver<Outcome>) -> bool {
+  waiter.recv_timeout(Duration::from_millis(100)).is_err()
+}
+
+fn acquire_within(table: &Arc<MappingTable>, pointer: Pointer) -> Outcome {
+  finished(&spawn_acquire(table, pointer))
 }
 
 fn reserve(table: &MappingTable, pointer: Pointer) -> EvictionGuard<'_> {
@@ -151,21 +166,72 @@ fn test_mapping_table_rollback_slot_pinned_by_flusher() {
   drop(reserve(&table, 1));
 
   let pinned = table.try_pin(block_id).unwrap();
-  let (tx, rx) = mpsc::channel();
-  {
-    let table = table.clone();
-    thread::spawn(move || {
-      let _ = tx.send(Outcome::commit(table.acquire(TABLE, 2)));
-    });
-  }
-  assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+  let waiter = spawn_acquire(&table, 2);
+  assert!(is_waiting(&waiter));
   drop(pinned);
 
   assert_eq!(
-    rx.recv_timeout(TIMEOUT).expect("acquire did not finish"),
+    finished(&waiter),
     Outcome::Evicted {
       block_id,
       evicted: true
     }
+  );
+}
+
+#[test]
+fn test_mapping_table_waiter_hits_installed_key_after_commit() {
+  let table = Arc::new(MappingTable::new(1, 1));
+  let guard = reserve(&table, 0);
+  let block_id = guard.get_block_id();
+
+  let waiter = spawn_acquire(&table, 0);
+  assert!(is_waiting(&waiter));
+  drop(guard.commit());
+
+  assert_eq!(finished(&waiter), Outcome::Hit(block_id));
+}
+
+#[test]
+fn test_mapping_table_waiter_installs_key_after_rollback() {
+  let table = Arc::new(MappingTable::new(1, 1));
+  let guard = reserve(&table, 0);
+  let block_id = guard.get_block_id();
+
+  let waiter = spawn_acquire(&table, 0);
+  assert!(is_waiting(&waiter));
+  drop(guard);
+
+  assert_eq!(
+    finished(&waiter),
+    Outcome::Evicted {
+      block_id,
+      evicted: false
+    }
+  );
+}
+
+#[test]
+fn test_mapping_table_waiters_of_one_key_share_one_install() {
+  let table = Arc::new(MappingTable::new(1, 1));
+  let guard = reserve(&table, 0);
+  let block_id = guard.get_block_id();
+
+  let waiters: Vec<_> = (0..3).map(|_| spawn_acquire(&table, 1)).collect();
+  assert!(waiters.iter().all(is_waiting));
+  drop(guard.commit());
+
+  let outcomes: Vec<_> = waiters.iter().map(finished).collect();
+  let installed = Outcome::Evicted {
+    block_id,
+    evicted: true,
+  };
+  assert!(outcomes.contains(&installed));
+  assert_eq!(
+    outcomes
+      .iter()
+      .filter(|&outcome| *outcome == Outcome::Hit(block_id))
+      .count(),
+    2
   );
 }
