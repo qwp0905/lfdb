@@ -1,9 +1,12 @@
 use std::{
   mem::{forget, ManuallyDrop},
-  sync::{atomic::Ordering, Arc},
+  sync::atomic::Ordering,
 };
 
-use super::loom::{AtomicU32, Backoff};
+use super::{
+  create_static_ref,
+  loom::{AtomicU32, Backoff},
+};
 
 /*
  * The high bit is the exclusive marker; the remaining bits store the shared
@@ -51,15 +54,10 @@ impl ExclusivePin {
         .compare_exchange_weak(current, current + 1, Ordering::Acquire, Ordering::Relaxed)
         .is_ok()
       {
-        return Some(SharedToken(&self.0));
+        return Some(SharedToken(self));
       }
       backoff.spin();
     }
-  }
-
-  pub fn try_shared_owned(self: &Arc<Self>) -> Option<OwnedSharedToken> {
-    forget(self.try_shared()?);
-    Some(OwnedSharedToken(self.clone()))
   }
 
   /*
@@ -72,20 +70,41 @@ impl ExclusivePin {
       .0
       .compare_exchange(0, EXCLUSIVE, Ordering::Acquire, Ordering::Relaxed)
       .ok()
-      .map(|_| ExclusiveToken(&self.0))
+      .map(|_| ExclusiveToken(self))
   }
 
   #[inline]
   pub fn is_exclusive(&self) -> bool {
     self.0.load(Ordering::Acquire) == EXCLUSIVE
   }
+
+  fn downgrade(&self) {
+    debug_assert_eq!(self.0.load(Ordering::Acquire), EXCLUSIVE);
+    self.0.store(1, Ordering::Release);
+  }
+
+  fn release_exclusive(&self) {
+    debug_assert_eq!(self.0.load(Ordering::Acquire), EXCLUSIVE);
+    self.0.store(0, Ordering::Release);
+  }
+
+  fn drop_shared(&self) {
+    self.0.fetch_sub(1, Ordering::Release);
+  }
+  fn drop_shared_in_place(&self) -> bool {
+    self.0.fetch_sub(1, Ordering::AcqRel) == 1
+  }
 }
 
-pub struct SharedToken<'a>(&'a AtomicU32);
+pub struct SharedToken<'a>(&'a ExclusivePin);
 impl<'a> SharedToken<'a> {
   pub fn drop_in_place(self) -> bool {
     let this = ManuallyDrop::new(self);
-    this.0.fetch_sub(1, Ordering::AcqRel) == 1
+    this.0.drop_shared_in_place()
+  }
+  pub unsafe fn into_static(self) -> SharedToken<'static> {
+    let this = ManuallyDrop::new(self);
+    SharedToken(create_static_ref(this.0))
   }
 }
 /*
@@ -98,19 +117,11 @@ impl<'a> SharedToken<'a> {
 impl<'a> Drop for SharedToken<'a> {
   #[inline]
   fn drop(&mut self) {
-    self.0.fetch_sub(1, Ordering::Release);
+    self.0.drop_shared();
   }
 }
 
-pub struct OwnedSharedToken(Arc<ExclusivePin>);
-impl Drop for OwnedSharedToken {
-  #[inline]
-  fn drop(&mut self) {
-    drop(SharedToken(&self.0 .0));
-  }
-}
-
-pub struct ExclusiveToken<'a>(&'a AtomicU32);
+pub struct ExclusiveToken<'a>(&'a ExclusivePin);
 impl<'a> ExclusiveToken<'a> {
   /**
    * Convert the exclusive token back into one shared token.
@@ -122,19 +133,15 @@ impl<'a> ExclusiveToken<'a> {
   #[inline]
   pub fn downgrade(self) -> SharedToken<'a> {
     let pin = self.0;
-    debug_assert_eq!(pin.load(Ordering::Acquire), EXCLUSIVE);
-
     forget(self);
-    pin.store(1, Ordering::Release);
-
+    pin.downgrade();
     SharedToken(pin)
   }
 }
 impl<'a> Drop for ExclusiveToken<'a> {
   #[inline]
   fn drop(&mut self) {
-    debug_assert_eq!(self.0.load(Ordering::Acquire), EXCLUSIVE);
-    self.0.store(0, Ordering::Release);
+    self.0.release_exclusive();
   }
 }
 
