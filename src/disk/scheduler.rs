@@ -1,21 +1,19 @@
 use std::{
   cell::Cell,
   io::{Error, ErrorKind, IoSlice, Result},
-  mem::{forget, replace, ManuallyDrop},
+  mem::{replace, ManuallyDrop},
   sync::Arc,
   time::Instant,
 };
 
-use crossbeam::utils::Backoff;
-
 use super::{max_iov, IOBackend, IO_RETRY};
 use crate::{
-  background::{create_task, create_task_with, AsyncTask, TaskFulfiller},
-  metrics::MetricsRegistry,
-  utils::{
-    create_static_ref, BatchQueue, ExclusivePin, Occupied, OwnedSharedToken, SBox,
-    SharedToken,
+  background::{
+    create_task, create_task_with, AsyncTask, OwnedRundownGuard, RundownGuard,
+    RundownProtection, TaskFulfiller,
   },
+  metrics::MetricsRegistry,
+  utils::{create_static_ref, BatchQueue, Occupied, SBox},
 };
 
 type WriteTask = (u64, IoSlice<'static>);
@@ -39,13 +37,13 @@ impl SyncScheduler {
 
   pub fn publish(
     &self,
-    pin: Option<OwnedSharedToken>,
+    token: Option<OwnedRundownGuard>,
     metrics: &Arc<MetricsRegistry>,
   ) -> AsyncTask<Result<()>> {
     let (f, o) = create_task();
     if let Some(occupied) = self.sync.compete_owned(f) {
       let guard =
-        RecursiveSync::new(occupied, self.backend.clone(), metrics.clone(), pin);
+        RecursiveSync::new(occupied, self.backend.clone(), metrics.clone(), token);
       drain_sync(guard);
     }
     o
@@ -74,7 +72,7 @@ pub struct IOScheduler {
   inner: SyncScheduler,
   write: WriteBatch,
   alloc: Option<Arc<AllocState>>,
-  pin: Arc<ExclusivePin>,
+  protection: Arc<RundownProtection>,
 }
 impl IOScheduler {
   pub fn new(backend: Arc<dyn IOBackend>) -> Self {
@@ -82,7 +80,7 @@ impl IOScheduler {
       inner: SyncScheduler::new(backend),
       write: WriteBatch::default(),
       alloc: None,
-      pin: Arc::new(ExclusivePin::new()),
+      protection: Arc::new(RundownProtection::new()),
     }
   }
   pub fn set_alloc(&mut self, alloc: u64) {
@@ -91,39 +89,33 @@ impl IOScheduler {
   pub fn backend(&self) -> &'_ Arc<dyn IOBackend> {
     &self.inner.backend
   }
-  pub fn try_pin(&self) -> Option<SharedToken<'_>> {
-    self.pin.try_shared()
+  pub fn try_pin(&self) -> Option<RundownGuard<'_>> {
+    self.protection.protect()
   }
-  pub fn try_pin_owned(&self) -> Option<OwnedSharedToken> {
-    self.pin.try_shared_owned()
+  pub fn try_pin_owned(&self) -> Option<OwnedRundownGuard> {
+    self.protection.protect_owned()
   }
 
   pub fn close(&self) {
-    if self.pin.is_exclusive() {
-      return;
-    }
-    let backoff = Backoff::new();
-    while self.pin.try_exclusive().map(forget).is_none() {
-      backoff.snooze();
-    }
+    self.protection.close();
   }
 
   pub fn publish_write(
     &self,
     buf: &'static [u8],
     offset: u64,
-    pin: OwnedSharedToken,
+    token: OwnedRundownGuard,
     metrics: &Arc<MetricsRegistry>,
   ) -> AsyncTask<Result<()>> {
     let (f, o) = create_task();
-    self.publish_write_request(buf, offset, pin, metrics, f);
+    self.publish_write_request(buf, offset, token, metrics, f);
     o
   }
   pub fn publish_write_with<R, F>(
     &self,
     buf: &'static [u8],
     offset: u64,
-    pin: OwnedSharedToken,
+    token: OwnedRundownGuard,
     metrics: &Arc<MetricsRegistry>,
     callback: F,
   ) -> AsyncTask<R>
@@ -132,14 +124,14 @@ impl IOScheduler {
     F: FnOnce(Result<()>) -> R + Send + 'static,
   {
     let (f, o) = create_task_with(callback);
-    self.publish_write_request(buf, offset, pin, metrics, f);
+    self.publish_write_request(buf, offset, token, metrics, f);
     o
   }
   fn publish_write_request(
     &self,
     buf: &'static [u8],
     offset: u64,
-    pin: OwnedSharedToken,
+    token: OwnedRundownGuard,
     metrics: &Arc<MetricsRegistry>,
     done: TaskFulfiller<Result<()>>,
   ) {
@@ -154,16 +146,16 @@ impl IOScheduler {
       self.inner.backend.clone(),
       metrics.clone(),
       self.alloc.clone(),
-      pin,
+      token,
     );
     drain_write(guard);
   }
   pub fn publish_sync(
     &self,
-    pin: OwnedSharedToken,
+    token: OwnedRundownGuard,
     metrics: &Arc<MetricsRegistry>,
   ) -> AsyncTask<Result<()>> {
-    self.inner.publish(Some(pin), metrics)
+    self.inner.publish(Some(token), metrics)
   }
 }
 
@@ -350,7 +342,7 @@ struct RecursiveWrite {
   backend: Arc<dyn IOBackend>,
   metrics: Arc<MetricsRegistry>,
   alloc: Option<Arc<AllocState>>,
-  pin: ManuallyDrop<OwnedSharedToken>,
+  token: ManuallyDrop<OwnedRundownGuard>,
 }
 impl RecursiveWrite {
   const fn new(
@@ -358,20 +350,20 @@ impl RecursiveWrite {
     backend: Arc<dyn IOBackend>,
     metrics: Arc<MetricsRegistry>,
     alloc: Option<Arc<AllocState>>,
-    pin: OwnedSharedToken,
+    token: OwnedRundownGuard,
   ) -> Self {
     Self {
       occupied: ManuallyDrop::new(occupied),
       backend,
       metrics,
       alloc,
-      pin: ManuallyDrop::new(pin),
+      token: ManuallyDrop::new(token),
     }
   }
 }
 impl Drop for RecursiveWrite {
   fn drop(&mut self) {
-    let pin = unsafe { ManuallyDrop::take(&mut self.pin) };
+    let token = unsafe { ManuallyDrop::take(&mut self.token) };
     let occupied = unsafe { ManuallyDrop::take(&mut self.occupied) };
     let Some(occupied) = occupied.release() else {
       return;
@@ -382,7 +374,7 @@ impl Drop for RecursiveWrite {
       self.backend.clone(),
       self.metrics.clone(),
       self.alloc.clone(),
-      pin,
+      token,
     ));
   }
 }
@@ -393,20 +385,20 @@ struct RecursiveSync {
   occupied: ManuallyDrop<Occupied<SyncBatch, SyncRequest>>,
   backend: Arc<dyn IOBackend>,
   metrics: Arc<MetricsRegistry>,
-  pin: Option<OwnedSharedToken>,
+  token: Option<OwnedRundownGuard>,
 }
 impl RecursiveSync {
   const fn new(
     occupied: Occupied<SyncBatch, SyncRequest>,
     backend: Arc<dyn IOBackend>,
     metrics: Arc<MetricsRegistry>,
-    pin: Option<OwnedSharedToken>,
+    token: Option<OwnedRundownGuard>,
   ) -> Self {
     Self {
       occupied: ManuallyDrop::new(occupied),
       backend,
       metrics,
-      pin,
+      token,
     }
   }
 }
@@ -420,7 +412,7 @@ impl Drop for RecursiveSync {
       occupied,
       self.backend.clone(),
       self.metrics.clone(),
-      self.pin.take(),
+      self.token.take(),
     ));
   }
 }

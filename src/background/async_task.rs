@@ -96,6 +96,10 @@ impl TaskRefInner {
     let ptr = self.0.erased();
     unsafe { (vtable.drop_in_place)(ptr) };
   }
+  fn into_raw(this: Self) -> *mut () {
+    let mut this = ManuallyDrop::new(this);
+    VPtr::into_raw(unsafe { ManuallyDrop::take(&mut this.0) })
+  }
 }
 impl Drop for TaskRefInner {
   fn drop(&mut self) {
@@ -121,6 +125,14 @@ impl<T> TaskFulfiller<T> {
     let mut this = ManuallyDrop::new(self);
     let inner = unsafe { ManuallyDrop::take(&mut this.task) };
     unsafe { inner.fulfill(value) };
+  }
+
+  pub fn into_raw(this: Self) -> *mut () {
+    let mut this = ManuallyDrop::new(this);
+    TaskRefInner::into_raw(unsafe { ManuallyDrop::take(&mut this.task) })
+  }
+  pub const unsafe fn from_raw(raw: *mut ()) -> Self {
+    Self::new(unsafe { VPtr::from_raw(raw) })
   }
 }
 impl<T> Drop for TaskFulfiller<T> {
