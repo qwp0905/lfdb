@@ -5,7 +5,7 @@ use std::{
   sync::{Mutex, MutexGuard},
 };
 
-use crossbeam::utils::Backoff;
+use crossbeam_utils::Backoff;
 use hashbrown::Equivalent;
 
 use super::{CacheNode, Evicted, GetOrEvicted};

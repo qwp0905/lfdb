@@ -3,7 +3,8 @@ use std::{
   thread::{current, Builder},
 };
 
-use crossbeam::{queue::SegQueue, utils::Backoff};
+use crossbeam_queue::SegQueue;
+use crossbeam_utils::Backoff;
 
 use super::{SharedFn, ThreadParker, ThreadSlot, UnwindSpawner};
 

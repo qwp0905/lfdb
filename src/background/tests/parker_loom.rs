@@ -1,50 +1,72 @@
-use std::collections::VecDeque;
+use std::array::from_fn;
 
 use loom::{
-  sync::{
-    atomic::{AtomicBool, AtomicUsize},
-    Arc, Mutex,
-  },
+  cell::UnsafeCell,
+  sync::atomic::{AtomicBool, AtomicUsize},
   thread,
 };
 
 use super::*;
 
+const SLOTS: usize = 16;
+
 /**
  * Weakest queue the parker may rely on: a pop that returns a value synchronizes
- * with its push, while a pop that finds nothing synchronizes with nobody.
+ * with its push and nothing else, a value whose push is still in flight may be
+ * missed, and an empty pop synchronizes with nobody. Values stay alive until
+ * the queue drops, since reclamation is the real queue's own responsibility.
  */
 struct WeakQueue<T> {
-  items: Mutex<VecDeque<T>>,
   len: AtomicUsize,
+  published: [AtomicBool; SLOTS],
+  slots: [UnsafeCell<Option<T>>; SLOTS],
+}
+impl<T> WeakQueue<T> {
+  fn get(&self, index: usize) -> &T {
+    self.slots[index].with(|slot| unsafe { (*slot).as_ref().unwrap() })
+  }
 }
 impl<T> Default for WeakQueue<T> {
   fn default() -> Self {
     Self {
-      items: Mutex::new(VecDeque::new()),
       len: AtomicUsize::new(0),
+      published: from_fn(|_| AtomicBool::new(false)),
+      slots: from_fn(|_| UnsafeCell::new(None)),
     }
   }
 }
 impl<T> WakerQueue<T> for WeakQueue<T> {
-  fn push(&self, value: T) {
-    let mut items = self.items.lock().unwrap();
-    items.push_back(value);
-    self.len.fetch_add(1, Ordering::Relaxed);
+  type PushRef<'a>
+    = &'a T
+  where
+    Self: 'a;
+
+  fn push(&self, value: T) -> Self::PushRef<'_> {
+    let index = self.len.fetch_add(1, Ordering::Relaxed);
+    assert!(index < SLOTS, "scenario pushed more than {SLOTS} entries");
+    self.slots[index].with_mut(|slot| unsafe { *slot = Some(value) });
+    self.published[index].store(true, Ordering::Release);
+    self.get(index)
   }
 
-  fn pop(&self) -> Option<T> {
-    if self.len.load(Ordering::Relaxed) == 0 {
-      return None;
+  fn pop_until(&self, mut predicate: impl FnMut(&T) -> bool) -> bool {
+    let len = self.len.load(Ordering::Relaxed).min(SLOTS);
+    for index in 0..len {
+      let published = &self.published[index];
+      if !published.load(Ordering::Relaxed) || !published.swap(false, Ordering::Acquire) {
+        continue;
+      }
+      if predicate(self.get(index)) {
+        return true;
+      }
     }
-    let mut items = self.items.lock().unwrap();
-    let value = items.pop_front()?;
-    self.len.fetch_sub(1, Ordering::Relaxed);
-    Some(value)
+    false
   }
 }
+unsafe impl<T: Send> Send for WeakQueue<T> {}
+unsafe impl<T: Send + Sync> Sync for WeakQueue<T> {}
 
-type Parker = ThreadParker<WeakQueue<SBox<Waker>>>;
+type Parker = ThreadParker<WeakQueue<Waker>>;
 
 fn model(f: impl Fn() + Sync + Send + 'static) {
   let mut builder = loom::model::Builder::new();
@@ -52,13 +74,40 @@ fn model(f: impl Fn() + Sync + Send + 'static) {
   builder.check(f);
 }
 
+/**
+ * Shares a value with spawned threads without a reference count, whose atomics
+ * loom would otherwise explore as interleavings unrelated to the parker.
+ * Every thread holding the value must be joined before this drops.
+ */
+struct Static<T: 'static>(&'static T);
+impl<T> Static<T> {
+  fn new(value: T) -> Self {
+    Self(Box::leak(Box::new(value)))
+  }
+
+  fn get(&self) -> &'static T {
+    self.0
+  }
+}
+impl<T> Deref for Static<T> {
+  type Target = T;
+  fn deref(&self) -> &T {
+    self.0
+  }
+}
+impl<T> Drop for Static<T> {
+  fn drop(&mut self) {
+    drop(unsafe { Box::from_raw(self.0 as *const T as *mut T) });
+  }
+}
+
 struct Work {
   parker: Parker,
   count: AtomicUsize,
 }
 impl Work {
-  fn new() -> Arc<Self> {
-    Arc::new(Self {
+  fn new() -> Static<Self> {
+    Static::new(Self {
       parker: Parker::new(),
       count: AtomicUsize::new(0),
     })
@@ -92,8 +141,8 @@ impl Work {
   }
 }
 
-fn spawn_waiter(work: &Arc<Work>) -> thread::JoinHandle<()> {
-  let work = work.clone();
+fn spawn_waiter(work: &Static<Work>) -> thread::JoinHandle<()> {
+  let work = work.get();
   thread::spawn(move || work.wait())
 }
 
@@ -125,11 +174,11 @@ fn every_waiter_receives_work() {
 #[test]
 fn wake_all_releases_every_waiter() {
   model(|| {
-    let parker = Arc::new(Parker::new());
-    let closed = Arc::new(AtomicBool::new(false));
+    let parker = Static::new(Parker::new());
+    let closed = Static::new(AtomicBool::new(false));
     let waiters = [0, 1].map(|_| {
-      let parker = parker.clone();
-      let closed = closed.clone();
+      let parker = parker.get();
+      let closed = closed.get();
       thread::spawn(move || {
         while parker
           .park_or_cancel(|| closed.load(Ordering::Acquire).then_some(()))
@@ -152,8 +201,8 @@ fn stale_entry_does_not_steal_wake_from_other_waiter() {
     let first = Work::new();
     let second = Work::new();
     let moving = {
-      let first = first.clone();
-      let second = second.clone();
+      let first = first.get();
+      let second = second.get();
       thread::spawn(move || {
         first.wait();
         second.wait();
@@ -161,6 +210,7 @@ fn stale_entry_does_not_steal_wake_from_other_waiter() {
     };
     let staying = spawn_waiter(&first);
 
+    moving.thread().unpark();
     first.produce();
     first.produce();
     second.produce();

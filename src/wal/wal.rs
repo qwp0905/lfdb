@@ -5,7 +5,7 @@ use std::{
   time::Duration,
 };
 
-use crossbeam::utils::Backoff;
+use crossbeam_utils::Backoff;
 
 use crate::{
   background::EventBus,

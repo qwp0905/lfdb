@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crossbeam::utils::Backoff;
+use crossbeam_utils::Backoff;
 
 use super::WAL_BLOCK_SIZE;
 

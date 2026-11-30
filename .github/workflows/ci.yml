@@ -34,7 +34,7 @@ jobs:
       - name: Check lint
         run: cargo clippy --all-targets -- -D warnings
       - name: Check loom lint
-        run: cargo clippy --lib --tests --release --config "build.rustflags=['--cfg','loom']" -- -D warnings
+        run: cargo clippy --lib --tests --release --config "build.rustflags=['--cfg','loom','--cfg','crossbeam_loom']" -- -D warnings
       - name: Run tests
         run: cargo test:cov
       - name: Run loom tests
