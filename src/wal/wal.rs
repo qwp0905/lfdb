@@ -299,6 +299,7 @@ impl WriteAheadLog {
       segment,
     } = reserved;
 
+    let notify = segment.notify_rotation();
     let pointer = buffer.get_pointer();
     let write_seq = buffer.get_write_seq_offset() + ticket.get_order() as WriteSeq;
 
@@ -306,6 +307,7 @@ impl WriteAheadLog {
     let replacement =
       segment.init_next(new, self.allocator.allocate(), write_seq, self.max_len);
     self.buffer.store(replacement);
+    drop(notify);
 
     buffer.flush_and_forget(ticket, &segment, &self.allocator);
     drop(buffer);
@@ -328,9 +330,15 @@ impl WriteAheadLog {
       let buffer = segment.load_log_buffer();
       let (ticket, overflow) = match buffer.reserve_append(len) {
         BookingResult::Overflow => {
+          let ptr = buffer.get_pointer();
           drop(buffer);
-          drop(segment);
-          backoff.snooze();
+
+          if ptr + 1 < self.max_len {
+            drop(segment);
+            backoff.snooze();
+            continue;
+          };
+          segment.wait_rotation();
           continue;
         }
         BookingResult::Available(ticket) => (ticket, None),
@@ -359,9 +367,9 @@ impl WriteAheadLog {
     }
   }
 
-  fn try_flush(&self, write_seq: WriteSeq) -> io::Result<bool> {
+  fn try_flush(&self, write_seq: WriteSeq) -> io::Result<TryFlushResult> {
     if self.durable_write_seq.load(Ordering::Relaxed) > write_seq {
-      return Ok(true);
+      return Ok(TryFlushResult::Completed);
     }
 
     let segment = self.buffer.load();
@@ -373,7 +381,7 @@ impl WriteAheadLog {
       self
         .durable_write_seq
         .fetch_max(segment_offset, Ordering::Relaxed);
-      return Ok(true);
+      return Ok(TryFlushResult::Completed);
     }
 
     let buffer = segment.load_log_buffer();
@@ -384,7 +392,12 @@ impl WriteAheadLog {
 
     if buffer_offset <= write_seq {
       let Some(current) = buffer.current_append() else {
-        return Ok(false);
+        if ptr + 1 < self.max_len {
+          return Ok(TryFlushResult::Spin);
+        }
+        drop(buffer);
+        segment.wait_rotation();
+        return Ok(TryFlushResult::Parked);
       };
 
       frontier = buffer_offset + current.get_order() as WriteSeq;
@@ -399,7 +412,7 @@ impl WriteAheadLog {
     self
       .durable_write_seq
       .fetch_max(frontier, Ordering::Relaxed);
-    Ok(true)
+    Ok(TryFlushResult::Completed)
   }
 
   pub fn flush_until(&self, write_seq: WriteSeq) -> Result {
@@ -408,11 +421,11 @@ impl WriteAheadLog {
       if let Some(kind) = self.state.load() {
         return Err(Error::WALFailed(kind));
       }
-      if !self.try_flush(write_seq).map_err(self.handle_failover())? {
-        backoff.snooze();
-        continue;
+      match self.try_flush(write_seq).map_err(self.handle_failover())? {
+        TryFlushResult::Spin => backoff.snooze(),
+        TryFlushResult::Parked => {}
+        TryFlushResult::Completed => return Ok(()),
       }
-      return Ok(());
     }
   }
 
@@ -504,6 +517,12 @@ impl ReservedAppend {
       ticket,
     }
   }
+}
+
+enum TryFlushResult {
+  Spin,
+  Parked,
+  Completed,
 }
 
 pub struct DurabilityGuard<'a> {

@@ -1,7 +1,9 @@
 use std::{cell::Cell, io, mem::ManuallyDrop, sync::Arc};
 
+use crossbeam_utils::Backoff;
+
 use crate::{
-  background::{create_task, AsyncTask, EventBus, TaskFulfiller},
+  background::{create_task, AsyncTask, EventBus, OnceParker, TaskFulfiller},
   disk::Pointer,
   page::{PageAllocator, PageRef},
   utils::{AtomicRef, AtomicSBox, BatchQueue, SBox},
@@ -35,6 +37,7 @@ pub struct SegmentBuffer {
   write_seq_offset: WriteSeq,
   generation: SegmentGeneration,
   event_bus: Arc<EventBus>,
+  parker: OnceParker,
 }
 impl SegmentBuffer {
   pub fn new(
@@ -55,6 +58,7 @@ impl SegmentBuffer {
       write_seq_offset,
       generation,
       event_bus,
+      parker: OnceParker::new(),
     }
   }
 
@@ -101,6 +105,20 @@ impl SegmentBuffer {
   pub const fn get_generation(&self) -> SegmentGeneration {
     self.generation
   }
+
+  pub fn wait_rotation(&self) {
+    let backoff = Backoff::new();
+    while !backoff.is_completed() {
+      if self.parker.is_woken() {
+        return;
+      }
+      backoff.snooze();
+    }
+    self.parker.park();
+  }
+  pub const fn notify_rotation(&self) -> NotifyRotation<'_> {
+    NotifyRotation(&self.parker)
+  }
 }
 impl Drop for SegmentBuffer {
   fn drop(&mut self) {
@@ -119,6 +137,13 @@ impl Drop for SegmentBuffer {
     self
       .event_bus
       .publish(WALSegmentRotated::new(last_write_seq, segment));
+  }
+}
+
+pub struct NotifyRotation<'a>(&'a OnceParker);
+impl<'a> Drop for NotifyRotation<'a> {
+  fn drop(&mut self) {
+    self.0.wake_all();
   }
 }
 
