@@ -38,6 +38,10 @@ impl OnceParker {
   pub fn wake_all(&self) {
     self.0.call_once_force(|_| ());
   }
+
+  pub fn is_woken(&self) -> bool {
+    self.0.is_completed()
+  }
 }
 impl Default for OnceParker {
   fn default() -> Self {
