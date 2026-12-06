@@ -1,5 +1,6 @@
 use std::{
-  mem::take,
+  mem::{take, ManuallyDrop},
+  ops::Deref,
   sync::{
     atomic::{AtomicU64, Ordering},
     Mutex,
@@ -29,11 +30,11 @@ impl FreeList {
     }
   }
 
-  pub fn alloc(&self) -> Pointer {
+  pub fn alloc(&self) -> FreePointer<'_> {
     if let Some(ptr) = self.released.pop() {
-      return ptr;
+      return FreePointer::new(self, ptr);
     }
-    self.file_end.fetch_add(1, Ordering::Relaxed)
+    FreePointer::new(self, self.file_end.fetch_add(1, Ordering::Relaxed))
   }
 
   pub fn dealloc(&self, pointer: Pointer) {
@@ -58,6 +59,32 @@ impl FreeList {
     debug_assert!(!protection.is_protected);
     protection.is_protected = true;
     DeallocGuard(self)
+  }
+}
+
+pub struct FreePointer<'a> {
+  free_list: &'a FreeList,
+  pointer: Pointer,
+}
+impl<'a> FreePointer<'a> {
+  const fn new(free_list: &'a FreeList, pointer: Pointer) -> Self {
+    Self { free_list, pointer }
+  }
+  pub const fn take(self) -> Pointer {
+    let pointer = self.pointer;
+    let _ = ManuallyDrop::new(self);
+    pointer
+  }
+}
+impl<'a> Drop for FreePointer<'a> {
+  fn drop(&mut self) {
+    self.free_list.dealloc(self.pointer);
+  }
+}
+impl<'a> Deref for FreePointer<'a> {
+  type Target = Pointer;
+  fn deref(&self) -> &Self::Target {
+    &self.pointer
   }
 }
 

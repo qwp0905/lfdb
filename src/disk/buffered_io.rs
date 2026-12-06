@@ -3,8 +3,8 @@ use std::{io, path::PathBuf, sync::Arc};
 use super::{DirHandle, IOBackend, IO_RETRY};
 use crate::{
   error::Result,
-  page::{AlignedArray, AlignedBuf, ALIGN},
-  utils::create_static_ref,
+  page::{AlignedBuf, ALIGN},
+  utils::{create_static_mut, create_static_ref},
   Error,
 };
 
@@ -30,11 +30,11 @@ impl AppendIOHandle {
       file_offset: 0,
     }
   }
-  pub fn append(&mut self, mut buf: &[u8]) -> Result {
+  pub async fn append(&mut self, mut buf: &[u8]) -> Result {
     while !buf.is_empty() {
       debug_assert!(self.buffer_offset <= ALIGN);
       if self.buffer_offset == ALIGN {
-        self.flush_buf()?;
+        self.flush_buf().await?;
         self.file_offset += ALIGN as u64;
         self.buffer_offset = 0;
       }
@@ -48,7 +48,7 @@ impl AppendIOHandle {
     }
     Ok(())
   }
-  fn flush_buf(&mut self) -> Result {
+  async fn flush_buf(&mut self) -> Result {
     for _ in 0..IO_RETRY {
       let buffer = self.buffer.take().unwrap();
       let len = buffer.len();
@@ -57,8 +57,7 @@ impl AppendIOHandle {
       let (result, buffer) = self
         .file
         .pwrite_with(static_ref, self.file_offset, move |result| (result, buffer))
-        .wait()
-        .unwrap();
+        .await;
       self.buffer = Some(buffer);
       if result.map_err(Error::IO)? == len {
         return Ok(());
@@ -72,9 +71,9 @@ impl AppendIOHandle {
    * The handle is consumed because this is the finalization step for the append
    * stream.
    */
-  pub fn flush_all(&mut self) -> Result {
-    self.flush_buf()?;
-    self.file.fsync().wait().unwrap().map_err(Error::IO)?;
+  pub async fn flush_all(&mut self) -> Result {
+    self.flush_buf().await?;
+    self.file.fsync().await.map_err(Error::IO)?;
     Ok(())
   }
 }
@@ -88,67 +87,81 @@ impl AppendIOHandle {
  */
 pub struct ScanIOHandle {
   file: Box<dyn IOBackend>,
-  buffer: AlignedArray,
+  buffer: Option<AlignedBuf>,
   buffer_offset: usize,
   file_offset: u64,
   base_dir: Arc<DirHandle>,
   filename: PathBuf,
 }
 impl ScanIOHandle {
-  pub const fn new(
+  pub fn new(
     file: Box<dyn IOBackend>,
     base_dir: Arc<DirHandle>,
     filename: PathBuf,
   ) -> Self {
     Self {
       file,
-      buffer: AlignedArray::new(),
+      buffer: Some(AlignedBuf::new(ALIGN)),
       buffer_offset: ALIGN,
       file_offset: 0,
       base_dir,
       filename,
     }
   }
-  fn fill_buf(&mut self) -> Result {
-    self
-      .file
-      .pread_exact(&mut *self.buffer, self.file_offset)
-      .map_err(Error::IO)?;
-    Ok(())
+  async fn fill_buf(&mut self) -> Result {
+    for _ in 0..IO_RETRY {
+      let mut buffer = self.buffer.take().unwrap();
+      let len = buffer.len();
+      // SAFETY: the callback owns `buffer` until the read completes.
+      let static_ref = unsafe { create_static_mut::<[u8]>(buffer.as_mut_slice()) };
+      let (result, buffer) = self
+        .file
+        .pread_with(static_ref, self.file_offset, move |result| (result, buffer))
+        .await;
+      self.buffer = Some(buffer);
+      if result.map_err(Error::IO)? == len {
+        return Ok(());
+      }
+    }
+    Err(Error::IO(io::Error::from(io::ErrorKind::UnexpectedEof)))
   }
-  pub fn read_to_vec(&mut self, bytes: usize) -> Result<Vec<u8>> {
+  pub async fn read_to_vec(&mut self, bytes: usize) -> Result<Vec<u8>> {
     let mut buf = vec![0; bytes];
-    self.read(&mut buf)?;
+    self.read(&mut buf).await?;
     Ok(buf)
   }
-  pub fn read_array<const N: usize>(&mut self) -> Result<[u8; N]> {
+  pub async fn read_array<const N: usize>(&mut self) -> Result<[u8; N]> {
     let mut buf = [0; N];
-    self.read(&mut buf)?;
+    self.read(&mut buf).await?;
     Ok(buf)
   }
-  fn read(&mut self, mut buf: &mut [u8]) -> Result {
+  async fn read(&mut self, mut buf: &mut [u8]) -> Result {
     while !buf.is_empty() {
       debug_assert!(self.buffer_offset <= ALIGN);
       if self.buffer_offset == ALIGN {
-        self.fill_buf()?;
+        self.fill_buf().await?;
         self.file_offset += ALIGN as u64;
         self.buffer_offset = 0;
       }
 
       let end = (self.buffer_offset + buf.len()).min(ALIGN);
       let bytes = end - self.buffer_offset;
-      buf[..bytes].copy_from_slice(&self.buffer[self.buffer_offset..end]);
+      let slice = &self.buffer.as_ref().unwrap().as_slice()[self.buffer_offset..end];
+      buf[..bytes].copy_from_slice(slice);
       self.buffer_offset = end;
       buf = &mut buf[bytes..];
     }
     Ok(())
   }
-  pub fn len(&self) -> Result<u64> {
-    let metadata = self.file.metadata().map_err(Error::IO)?;
-    Ok(metadata.len())
+  pub async fn len(&self) -> Result<u64> {
+    self.file.len().await.map_err(Error::IO)
   }
-  pub fn truncate(&self) -> Result {
-    self.base_dir.remove(&self.filename).map_err(Error::IO)
+  pub async fn truncate(&self) -> Result {
+    self
+      .base_dir
+      .remove(&self.filename)
+      .await
+      .map_err(Error::IO)
   }
   pub const fn get_offset(&self) -> u64 {
     self.file_offset + (self.buffer_offset as u64) - (ALIGN as u64)

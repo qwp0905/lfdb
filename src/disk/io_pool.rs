@@ -1,9 +1,13 @@
 use std::{
+  cell::UnsafeCell,
   convert::identity,
   fs::DirEntry,
+  future::{ready, Future, Ready},
   io,
   path::{Path, PathBuf},
-  sync::{Arc, Mutex},
+  pin::Pin,
+  sync::Arc,
+  task::{Context, Poll},
   thread::sleep,
   time::Duration,
 };
@@ -12,9 +16,10 @@ use super::{
   AppendIOHandle, DirHandle, DiskBackend, IOScheduler, OpenFlags, ScanIOHandle,
 };
 use crate::{
-  background::{AsyncTask, TryWaitError},
-  metrics::{measure, MetricsRegistry},
-  utils::{error, just_drop, ShortenedMutex},
+  background::AsyncTask,
+  disk::IO_RETRY,
+  metrics::MetricsRegistry,
+  utils::{error, just_drop, AsyncMutex},
   Error, Result,
 };
 
@@ -22,36 +27,22 @@ const RETRY_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_RETRY: u8 = 10;
 
 pub enum PendingIO<T: 'static = io::Result<()>> {
-  Fulfilled(T),
+  Fulfilled(Ready<T>),
   Scheduled(AsyncTask<T>),
 }
 impl<T> PendingIO<T> {
-  pub fn wait(self) -> T {
-    match self {
-      Self::Fulfilled(v) => v,
-      Self::Scheduled(o) => o.wait().unwrap(),
-    }
-  }
-
-  pub fn try_wait(self) -> std::result::Result<T, TryWaitError<Self>> {
-    match self {
-      Self::Fulfilled(v) => Ok(v),
-      Self::Scheduled(task) => task
-        .try_wait()
-        .map_err(|err| err.map_empty(|pending| Self::Scheduled(pending))),
-    }
-  }
-
-  pub fn try_park(&self) -> bool {
-    match self {
-      Self::Fulfilled(_) => false,
-      Self::Scheduled(task) => task.try_park(),
-    }
+  fn fulfilled(v: T) -> Self {
+    Self::Fulfilled(ready(v))
   }
 }
-impl<T> PendingIO<io::Result<T>> {
-  pub fn wait_flatten(self) -> Result<T> {
-    self.wait().map_err(Error::IO)
+
+impl<T> Future for PendingIO<T> {
+  type Output = T;
+  fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    match self.get_mut() {
+      Self::Fulfilled(ready) => Pin::new(ready).poll(cx),
+      Self::Scheduled(task) => Pin::new(task).poll(cx),
+    }
   }
 }
 
@@ -68,7 +59,7 @@ pub struct IOPool {
   base_dir: Arc<DirHandle>,
 }
 impl IOPool {
-  pub fn with_backend<T: DiskBackend + 'static>(
+  pub async fn with_backend<T: DiskBackend + 'static>(
     backend: T,
     base_path: &Path,
     metrics: Arc<MetricsRegistry>,
@@ -77,6 +68,7 @@ impl IOPool {
     // same database directory. Retry is a courtesy delay, not a recovery protocol:
     // if another process keeps the lock, opening the pool fails.
     let base_dir = DirHandle::ensure(base_path, Arc::new(backend), metrics.clone())
+      .await
       .map_err(Error::IO)
       .map(Arc::new)?;
     for _ in 0..MAX_RETRY {
@@ -94,21 +86,19 @@ impl IOPool {
     Err(Error::DirOpenFailed)
   }
 
-  pub fn open_append_io(&self, filename: &Path) -> Result<AppendIOHandle> {
+  pub async fn open_append_io(&self, filename: &Path) -> Result<AppendIOHandle> {
     let backend = self
       .base_dir
       .open(OpenFlags::write_only(), filename)
-      .wait()
-      .unwrap()
+      .await
       .map_err(Error::IO)?;
     Ok(AppendIOHandle::new(backend))
   }
-  pub fn open_scan_io(&self, filename: &Path) -> Result<ScanIOHandle> {
+  pub async fn open_scan_io(&self, filename: &Path) -> Result<ScanIOHandle> {
     let backend = self
       .base_dir
       .open(OpenFlags::read_only(), filename)
-      .wait()
-      .unwrap()
+      .await
       .map_err(Error::IO)?;
     Ok(ScanIOHandle::new(
       backend,
@@ -129,7 +119,7 @@ impl IOPool {
     let flags = OpenFlags::full();
     let metrics = self.metrics.clone();
     let base_dir = self.base_dir.clone();
-    let name = Mutex::new(filename.to_path_buf());
+    let name = AsyncMutex::new(filename.to_path_buf());
     self.base_dir.open_with(flags, filename, |result| {
       let result = result.map(|backend| IOHandle {
         scheduler: IOScheduler::new(Arc::from(backend)),
@@ -145,18 +135,9 @@ impl IOPool {
     self.open_full_with(filename, identity)
   }
 
-  pub fn open_dynamic_sized(&self, filename: &Path) -> Result<IOHandle> {
-    let mut handle = self
-      .open_full(filename)
-      .wait()
-      .unwrap()
-      .map_err(Error::IO)?;
-    let len = handle
-      .scheduler
-      .backend()
-      .metadata()
-      .map_err(Error::IO)?
-      .len();
+  pub async fn open_dynamic_sized(&self, filename: &Path) -> Result<IOHandle> {
+    let mut handle = self.open_full(filename).await.map_err(Error::IO)?;
+    let len = handle.scheduler.backend().len().await.map_err(Error::IO)?;
     handle.scheduler.set_alloc(len);
     Ok(handle)
   }
@@ -184,17 +165,17 @@ impl IOPool {
    * primitive so the caller decides which namespace changes require a durability
    * boundary.
    */
-  pub fn sync_dir(&self) -> Result {
-    self.base_dir.fdatasync().wait_flatten()
+  pub async fn sync_dir(&self) -> Result {
+    self.base_dir.fdatasync().await.map_err(Error::IO)
   }
   pub fn read_dir(&self) -> Result<Vec<DirEntry>> {
     self.base_dir.read().map_err(Error::IO)
   }
-  pub fn truncate(&self, filename: &Path) -> Result<()> {
-    self.base_dir.remove(filename).map_err(Error::IO)
+  pub async fn truncate(&self, filename: &Path) -> Result<()> {
+    self.base_dir.remove(filename).await.map_err(Error::IO)
   }
-  pub fn exists(&self, filename: &Path) -> Result<bool> {
-    self.base_dir.exists(filename).map_err(Error::IO)
+  pub async fn exists(&self, filename: &Path) -> Result<bool> {
+    self.base_dir.exists(filename).await.map_err(Error::IO)
   }
 }
 /*
@@ -220,32 +201,59 @@ pub struct IOHandle {
   scheduler: IOScheduler,
   metrics: Arc<MetricsRegistry>,
   base_dir: Arc<DirHandle>,
-  filename: Mutex<PathBuf>,
+  filename: AsyncMutex<PathBuf>,
 }
 impl IOHandle {
-  pub fn read(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
-    let _pin = self.scheduler.try_pin().expect("read from a closed handle");
-    measure!(
-      self.metrics.disk_read,
-      self.scheduler.backend().pread_exact(buf, offset)
-    )
+  pub async fn read_with<T, F>(
+    &self,
+    buf: &'static mut [u8],
+    offset: u64,
+    callback: F,
+  ) -> T
+  where
+    T: Send + 'static,
+    F: FnOnce(io::Result<()>) -> T + Send + 'static,
+  {
+    let Some(pin) = self.scheduler.try_pin_owned() else {
+      return callback(Ok(()));
+    };
+    let len = buf.len();
+    let start = self.metrics.disk_read.start();
+    let metrics = self.metrics.clone();
+    let mut callback = move |result: io::Result<()>| {
+      drop(pin);
+      metrics.disk_read.record(start);
+      callback(result)
+    };
+
+    let buf = UnsafeCell::from_mut(buf);
+    for _ in 0..IO_RETRY {
+      let result = self
+        .scheduler
+        .backend()
+        .pread_with(
+          unsafe { &mut *buf.get() },
+          offset,
+          move |result| match result {
+            Ok(n) if n < len => Err(callback),
+            Ok(_) => Ok(callback(Ok(()))),
+            Err(err) => Ok(callback(Err(err))),
+          },
+        )
+        .await;
+      match result {
+        Ok(v) => return v,
+        Err(err) => callback = err,
+      }
+    }
+    callback(Err(io::Error::from(io::ErrorKind::UnexpectedEof)))
   }
 
-  pub fn sync_dir_async(&self) -> PendingIO {
+  pub fn sync_dir(&self) -> PendingIO {
     self.base_dir.fdatasync()
   }
 
-  pub fn write_async(&self, buf: &'static [u8], offset: u64) -> PendingIO {
-    let Some(pin) = self.scheduler.try_pin_owned() else {
-      return PendingIO::Fulfilled(Ok(()));
-    };
-    let done = self
-      .scheduler
-      .publish_write(buf, offset, pin, &self.metrics);
-    PendingIO::Scheduled(done)
-  }
-
-  pub fn write_async_with<R, F>(
+  pub fn write_with<R, F>(
     &self,
     buf: &'static [u8],
     offset: u64,
@@ -256,7 +264,7 @@ impl IOHandle {
     F: FnOnce(io::Result<()>) -> R + Send + 'static,
   {
     let Some(pin) = self.scheduler.try_pin_owned() else {
-      return PendingIO::Fulfilled(callback(Ok(())));
+      return PendingIO::fulfilled(callback(Ok(())));
     };
     let done =
       self
@@ -265,25 +273,25 @@ impl IOHandle {
     PendingIO::Scheduled(done)
   }
 
-  pub fn fdatasync_async(&self) -> PendingIO {
+  pub fn fdatasync(&self) -> PendingIO {
     let Some(pin) = self.scheduler.try_pin_owned() else {
-      return PendingIO::Fulfilled(Ok(()));
+      return PendingIO::fulfilled(Ok(()));
     };
     let done = self.scheduler.publish_sync(pin, &self.metrics);
     PendingIO::Scheduled(done)
   }
 
-  pub fn fsync_async(&self) -> PendingIO {
+  pub fn fsync(&self) -> PendingIO {
     let Some(pin) = self.scheduler.try_pin_owned() else {
-      return PendingIO::Fulfilled(Ok(()));
+      return PendingIO::fulfilled(Ok(()));
     };
     let done = self.scheduler.backend().fsync_with(just_drop(pin));
     PendingIO::Scheduled(done)
   }
 
-  pub fn fallocate_async(&self, offset: u64, len: u64) -> PendingIO {
+  pub fn fallocate(&self, offset: u64, len: u64) -> PendingIO {
     let Some(pin) = self.scheduler.try_pin_owned() else {
-      return PendingIO::Fulfilled(Ok(()));
+      return PendingIO::fulfilled(Ok(()));
     };
     let done = self
       .scheduler
@@ -298,7 +306,7 @@ impl IOHandle {
     F: FnOnce(io::Result<()>, Self) -> T + Send + 'static,
   {
     let Some(pin) = self.scheduler.try_pin_owned() else {
-      return PendingIO::Fulfilled(callback(Ok(()), self));
+      return PendingIO::fulfilled(callback(Ok(()), self));
     };
     let backend = self.scheduler.backend().clone();
     let callback = move |result: io::Result<()>| {
@@ -316,14 +324,15 @@ impl IOHandle {
    * out the operations already in flight and rejects any later ones before the
    * file is removed.
    */
-  pub fn truncate(&self) -> io::Result<()> {
-    self.scheduler.close();
-    self.base_dir.remove(&self.filename.l())
+  pub async fn truncate(&self) -> io::Result<()> {
+    self.scheduler.close().await;
+    let name = self.filename.lock().await;
+    self.base_dir.remove(&name).await
   }
 
-  pub fn rename(&self, new_filename: PathBuf) -> io::Result<()> {
-    let mut filename = self.filename.l();
-    self.base_dir.rename(&filename, &new_filename)?;
+  pub async fn rename(&self, new_filename: PathBuf) -> io::Result<()> {
+    let mut filename = self.filename.lock().await;
+    self.base_dir.rename(&filename, &new_filename).await?;
     *filename = new_filename;
     Ok(())
   }

@@ -3,7 +3,7 @@ use std::io;
 use super::{IOHandle, PendingIO, Pointer};
 use crate::{
   error::Result,
-  page::{Page, PageMut},
+  page::{Page, PageRef},
   Error,
 };
 
@@ -32,11 +32,13 @@ impl<const N: usize> BlockIOHandle<N> {
     Self { handle }
   }
 
-  pub fn read(&self, pointer: Pointer, page: PageMut<N>) -> Result {
-    self
+  pub async fn read(&self, pointer: Pointer, mut page: PageRef<N>) -> Result<PageRef<N>> {
+    let static_mut = unsafe { page.as_page_mut().into_static().into_mut_slice() };
+    let (result, page) = self
       .handle
-      .read(page.into_mut_slice(), Self::cvt(pointer))
-      .map_err(Error::IO)
+      .read_with(static_mut, Self::cvt(pointer), move |result| (result, page))
+      .await;
+    result.map(|_| page).map_err(Error::IO)
   }
 
   pub fn write_async_with<
@@ -49,17 +51,15 @@ impl<const N: usize> BlockIOHandle<N> {
     callback: F,
   ) -> PendingIO<T> {
     let slice = page.as_slice();
-    self
-      .handle
-      .write_async_with(slice, Self::cvt(pointer), callback)
+    self.handle.write_with(slice, Self::cvt(pointer), callback)
   }
 
   #[inline]
   pub fn fsync(&self) -> PendingIO {
-    self.handle.fsync_async()
+    self.handle.fsync()
   }
 
-  pub fn truncate(&self) -> Result {
-    self.handle.truncate().map_err(Error::IO)
+  pub async fn truncate(&self) -> Result {
+    self.handle.truncate().await.map_err(Error::IO)
   }
 }

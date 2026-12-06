@@ -9,8 +9,8 @@ use std::{
 use super::{max_iov, IOBackend, IO_RETRY};
 use crate::{
   background::{
-    create_task, create_task_with, AsyncTask, OwnedRundownGuard, RundownGuard,
-    RundownProtection, TaskFulfiller,
+    create_task, create_task_with, AsyncTask, OwnedRundownGuard, RundownProtection,
+    TaskFulfiller,
   },
   metrics::MetricsRegistry,
   utils::{create_static_ref, BatchQueue, Occupied, SBox},
@@ -89,28 +89,14 @@ impl IOScheduler {
   pub fn backend(&self) -> &'_ Arc<dyn IOBackend> {
     &self.inner.backend
   }
-  pub fn try_pin(&self) -> Option<RundownGuard<'_>> {
-    self.protection.protect()
-  }
   pub fn try_pin_owned(&self) -> Option<OwnedRundownGuard> {
     self.protection.protect_owned()
   }
 
-  pub fn close(&self) {
-    self.protection.close();
+  pub async fn close(&self) {
+    self.protection.close().await;
   }
 
-  pub fn publish_write(
-    &self,
-    buf: &'static [u8],
-    offset: u64,
-    token: OwnedRundownGuard,
-    metrics: &Arc<MetricsRegistry>,
-  ) -> AsyncTask<Result<()>> {
-    let (f, o) = create_task();
-    self.publish_write_request(buf, offset, token, metrics, f);
-    o
-  }
   pub fn publish_write_with<R, F>(
     &self,
     buf: &'static [u8],
@@ -297,7 +283,10 @@ fn finish_write(guard: RecursiveWrite, buffered: Vec<WriteRequest>) {
   };
 }
 
-fn create_write_callback(batched: BatchedWrite, trial: u8) -> impl FnOnce(Result<usize>) {
+const fn create_write_callback(
+  batched: BatchedWrite,
+  trial: u8,
+) -> impl FnOnce(Result<usize>) {
   move |result: Result<usize>| match result {
     Ok(c) if c < batched.bytes_len() => retry_write(batched, trial + 1),
     Ok(_) => batched.resolve(),
@@ -320,7 +309,7 @@ fn retry_write(batched: BatchedWrite, trial: u8) {
   };
 }
 
-fn create_fallocate_callback(
+const fn create_fallocate_callback(
   guard: RecursiveWrite,
   buffered: Vec<WriteRequest>,
   allocated: u64,

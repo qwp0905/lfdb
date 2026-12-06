@@ -1,13 +1,11 @@
 use std::{
-  fs::{create_dir_all, exists, read_dir, remove_file, rename, File, TryLockError},
+  fs::{create_dir_all, read_dir, File, TryLockError},
   io::Result,
   path::Path,
   sync::Arc,
 };
 
-use super::{
-  from_raw, pread, AsyncIO, BoundIOTask, DiskBackend, DiskTask, IOBackend, IOTask,
-};
+use super::{from_raw, AsyncIO, BoundIOTask, DiskBackend, DiskTask, IOBackend, IOTask};
 
 /**
  * The default `IOBackend` implementation is just `std::fs::File`.
@@ -22,12 +20,18 @@ impl DefaultIOBackend {
   }
 }
 impl IOBackend for DefaultIOBackend {
-  fn pread(&self, buf: &mut [u8], offset: u64) -> Result<usize> {
-    pread(&self.file, buf, offset)
-  }
-
   fn submit(&self, task: IOTask) {
     let task = match task {
+      IOTask::Pread {
+        offset,
+        buf,
+        fulfiller,
+      } => BoundIOTask::Pread {
+        offset,
+        buf,
+        file: self.file.clone(),
+        fulfiller,
+      },
       IOTask::Pwrite {
         offset,
         buf,
@@ -66,13 +70,14 @@ impl IOBackend for DefaultIOBackend {
         file: self.file.clone(),
         fulfiller,
       },
+      IOTask::FileLen { fulfiller } => BoundIOTask::FileLen {
+        file: self.file.clone(),
+        fulfiller,
+      },
     };
     self.async_io.submit(task);
   }
 
-  fn metadata(&self) -> Result<std::fs::Metadata> {
-    self.file.metadata()
-  }
   fn try_flock(&self) -> Result<bool> {
     match self.file.try_lock() {
       Ok(_) => Ok(true),
@@ -111,6 +116,19 @@ impl DiskBackend for DefaultDiskBackend {
         flags,
         fulfiller,
       },
+      DiskTask::RemoveFile { path, fulfiller } => {
+        BoundIOTask::RemoveFile { path, fulfiller }
+      }
+      DiskTask::Exists { path, fulfiller } => BoundIOTask::Exists { path, fulfiller },
+      DiskTask::Rename {
+        from,
+        to,
+        fulfiller,
+      } => BoundIOTask::Rename {
+        from,
+        to,
+        fulfiller,
+      },
     };
     self.async_io.submit(task);
   }
@@ -120,16 +138,6 @@ impl DiskBackend for DefaultDiskBackend {
   }
   fn read_dir(&self, path: &Path) -> Result<std::fs::ReadDir> {
     read_dir(path)
-  }
-  fn remove_file(&self, path: &Path) -> Result<()> {
-    remove_file(path)
-  }
-
-  fn exists(&self, path: &Path) -> Result<bool> {
-    exists(path)
-  }
-  fn rename(&self, from: &Path, to: &Path) -> Result<()> {
-    rename(from, to)
   }
 
   fn ensure_dir(&self, path: &Path) -> Result<()> {
