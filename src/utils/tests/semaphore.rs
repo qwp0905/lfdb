@@ -3,14 +3,15 @@ use super::*;
 use std::{
   sync::{
     atomic::{AtomicUsize, Ordering},
-    mpsc, Arc, Barrier,
+    Arc,
   },
-  thread,
   time::Duration,
 };
 
-#[test]
-fn limits_concurrent_entries() {
+use tokio::{sync::Barrier, task::yield_now, time::timeout};
+
+#[tokio::test(flavor = "multi_thread")]
+async fn limits_concurrent_entries() {
   const PERMITS: usize = 3;
   const THREADS: usize = 16;
   const ROUNDS: usize = 64;
@@ -29,18 +30,18 @@ fn limits_concurrent_entries() {
       let max_active = Arc::clone(&max_active);
       let entered = Arc::clone(&entered);
 
-      thread::spawn(move || {
-        barrier.wait();
+      tokio::spawn(async move {
+        barrier.wait().await;
 
         for _ in 0..ROUNDS {
-          let _permit = semaphore.acquire();
+          let _permit = semaphore.acquire().await;
           let current = active.fetch_add(1, Ordering::AcqRel) + 1;
           assert!(current <= PERMITS);
 
           max_active.fetch_max(current, Ordering::AcqRel);
           entered.fetch_add(1, Ordering::Relaxed);
 
-          thread::yield_now();
+          yield_now().await;
           active.fetch_sub(1, Ordering::AcqRel);
         }
       })
@@ -48,7 +49,7 @@ fn limits_concurrent_entries() {
     .collect::<Vec<_>>();
 
   for handle in handles {
-    handle.join().unwrap();
+    handle.await.unwrap();
   }
 
   assert_eq!(entered.load(Ordering::Acquire), THREADS * ROUNDS);
@@ -56,26 +57,25 @@ fn limits_concurrent_entries() {
   assert_eq!(active.load(Ordering::Acquire), 0);
 }
 
-#[test]
-fn acquire_waits_until_permit_is_released() {
+#[tokio::test]
+async fn acquire_waits_until_permit_is_released() {
   let semaphore = Arc::new(Semaphore::new(1));
-  let permit = semaphore.acquire();
-  let (ready_tx, ready_rx) = mpsc::channel();
-  let (acquired_tx, acquired_rx) = mpsc::channel();
+  let permit = semaphore.acquire().await;
 
-  let handle = {
+  let mut handle = {
     let semaphore = Arc::clone(&semaphore);
-    thread::spawn(move || {
-      ready_tx.send(()).unwrap();
-      let _permit = semaphore.acquire();
-      acquired_tx.send(()).unwrap();
+    tokio::spawn(async move {
+      let _permit = semaphore.acquire().await;
     })
   };
 
-  ready_rx.recv().unwrap();
-  assert!(acquired_rx.recv_timeout(Duration::from_millis(20)).is_err());
+  assert!(timeout(Duration::from_millis(20), &mut handle)
+    .await
+    .is_err());
 
   drop(permit);
-  acquired_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-  handle.join().unwrap();
+  timeout(Duration::from_secs(1), handle)
+    .await
+    .expect("acquire did not finish")
+    .unwrap();
 }
