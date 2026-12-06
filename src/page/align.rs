@@ -1,44 +1,16 @@
 /**
  * Aligned byte buffers for direct I/O.
  *
- * These types are alignment utilities, not storage pages. `AlignedArray` is the
- * minimum fixed-size aligned buffer used for one alignment unit, while
- * `AlignedBuf` is a dynamically sized heap buffer whose allocation size is
- * rounded up to the required alignment.
+ * These types are alignment utilities, not storage pages. `AlignedBuf` is a
+ * dynamically sized heap buffer whose allocation size is rounded up to the
+ * required alignment.
  */
 use std::{
   alloc::{alloc_zeroed, dealloc, handle_alloc_error, Layout},
-  ops::{Deref, DerefMut},
   slice::{from_raw_parts, from_raw_parts_mut},
 };
 
 pub const ALIGN: usize = 512;
-
-/**
- * Fixed one-alignment-unit buffer.
- *
- * This is useful as a small staging buffer when direct I/O requires both the
- * address and the length to be aligned.
- */
-#[repr(align(512))]
-pub struct AlignedArray([u8; ALIGN]);
-impl AlignedArray {
-  pub const fn new() -> Self {
-    Self([0; ALIGN])
-  }
-}
-impl Deref for AlignedArray {
-  type Target = [u8; ALIGN];
-
-  fn deref(&self) -> &Self::Target {
-    &self.0
-  }
-}
-impl DerefMut for AlignedArray {
-  fn deref_mut(&mut self) -> &mut Self::Target {
-    &mut self.0
-  }
-}
 
 const ALIGN_MASK: usize = ALIGN - 1;
 const ALIGN_BITS: u32 = ALIGN.trailing_zeros();

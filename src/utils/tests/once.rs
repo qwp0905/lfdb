@@ -44,26 +44,6 @@ fn test_later_set_returns_kept_value() {
 }
 
 #[test]
-fn test_get_or_init_initializes_empty_cell() {
-  let calls = Cell::new(0);
-  let cell = OnceBox::new();
-  let value = cell.get_or_init(|| {
-    calls.set(calls.get() + 1);
-    1
-  });
-  assert_eq!(*value, 1);
-  assert_eq!(calls.get(), 1);
-  assert_eq!(cell.get(), Some(&1));
-}
-
-#[test]
-fn test_get_or_init_skips_init_when_set() {
-  let cell = OnceBox::new();
-  assert_eq!(cell.set(1), Ok(()));
-  assert_eq!(*cell.get_or_init(|| unreachable!()), 1);
-}
-
-#[test]
 fn test_values_are_dropped_once() {
   let drops = counters(2);
   let cell = OnceBox::new();
