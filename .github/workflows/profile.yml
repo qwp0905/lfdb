@@ -42,7 +42,7 @@ env:
 
 jobs:
   flamegraph:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
       - name: Free disk space
         run: |
@@ -64,12 +64,7 @@ jobs:
       - name: Install perf and flamegraph
         run: |
           sudo apt-get update
-          sudo apt install -y linux-tools-common linux-tools-generic linux-tools-`uname -r` || true
-          if [ ! -f /usr/lib/linux-tools/`uname -r`/perf ]; then
-            FROM_KERNEL=$(ls -d /usr/lib/linux-tools/*/perf 2>/dev/null | head -1 | xargs dirname | xargs basename)
-            sudo mkdir -p /usr/lib/linux-tools/`uname -r`
-            sudo ln -s /usr/lib/linux-tools/$FROM_KERNEL/perf /usr/lib/linux-tools/`uname -r`/perf
-          fi
+          sudo apt-get install -y linux-perf
           command -v flamegraph || cargo install flamegraph
 
       - name: Allow perf for unprivileged users
@@ -77,6 +72,7 @@ jobs:
 
       - name: Run flamegraph
         env:
+          RUSTFLAGS: -Clink-arg=-Wl,--no-rosegment
           YCSB_RECORD_COUNT: ${{ github.event.inputs.record_count }}
           YCSB_OP_COUNT: ${{ github.event.inputs.op_count }}
           YCSB_THREAD_COUNT: ${{ github.event.inputs.thread_count }}
