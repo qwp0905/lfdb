@@ -1,7 +1,7 @@
 use std::time::Instant;
 
 use crate::{
-  background::EventBus,
+  background::{block_on, EventBus},
   maintenance::{CompactionCommitted, DropTableCommitted},
   metrics::MetricsRegistry,
   mvcc::{TxSnapshot, TxState},
@@ -108,7 +108,7 @@ impl<'a> Transaction<'a> {
     }
 
     let table_meta = self.orchestrator.create_table_metadata(name);
-    let table = self.orchestrator.open_table(&table_meta)?;
+    let table = block_on(self.orchestrator.open_table(&table_meta))?;
     let cursor = match Cursor::initialize(table.clone(), &self.context, self.metrics) {
       Ok(c) => c,
       Err(err) => {
@@ -183,7 +183,7 @@ impl<'a> Transaction<'a> {
     let table_meta = self.orchestrator.create_table_metadata(name);
     metadata.set_compaction(&table_meta);
 
-    let new_table = self.orchestrator.open_table(&table_meta)?;
+    let new_table = block_on(self.orchestrator.open_table(&table_meta))?;
     if let Err(err) = Cursor::initialize(new_table.clone(), &self.context, self.metrics)
       .and_then(|_| cursor.insert(name.as_bytes().to_vec(), metadata.to_vec()))
     {
@@ -210,7 +210,7 @@ impl<'a> Transaction<'a> {
 
     let old = TableMetadataView::from_bytes(&bytes)?;
     let new = self.orchestrator.create_table_metadata(name);
-    let new_table = self.orchestrator.open_table(&new)?;
+    let new_table = block_on(self.orchestrator.open_table(&new))?;
     if let Err(err) = Cursor::initialize(new_table.clone(), &self.context, self.metrics)
       .and_then(|_| cursor.insert(name.as_bytes().to_vec(), new.to_vec()))
     {
@@ -245,13 +245,13 @@ impl<'a> Transaction<'a> {
     }
 
     let id = state.get_id();
-    match self.orchestrator.commit_tx(id) {
+    match block_on(self.orchestrator.commit_tx(id)) {
       Ok(_guard) => state.deactive(),
       Err(err) => {
         state.make_available();
         return Err(err);
       }
-    }
+    };
     self.metrics.transaction_commit_count.inc();
     let version = self.context.state().current_version();
 

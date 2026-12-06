@@ -69,14 +69,14 @@ impl<'a> ReadonlyPolicy for TxContext<'a> {
   fn is_active(&self, owner: TxId) -> bool {
     self.snapshot.is_active(&owner)
   }
-  fn fetch_slot(
+  async fn fetch_slot(
     &self,
     pointer: Pointer,
     table: &TableHandleRef,
   ) -> Result<crate::cache::CachedSlot<'_>> {
-    self.orchestrator.fetch(pointer, table)
+    self.orchestrator.fetch(pointer, table).await
   }
-  fn read_blob(
+  async fn read_blob(
     &self,
     blob_id: crate::blob::BlobId,
     offset: crate::blob::BlobOffset,
@@ -85,8 +85,9 @@ impl<'a> ReadonlyPolicy for TxContext<'a> {
     let blob = self
       .orchestrator
       .get_blob_handle(blob_id)
+      .await
       .unwrap_or_else(|| unreachable!("blob id {blob_id} must exists"));
-    blob.read_at(offset, len)
+    blob.read_at(offset, len).await
   }
 }
 impl<'a> WritablePolicy for TxContext<'a> {
@@ -97,32 +98,35 @@ impl<'a> WritablePolicy for TxContext<'a> {
    * during WAL replay. Reads and non-WAL work do not make the transaction
    * replay-visible.
    */
-  fn commit_write<T: Serializable>(
+  async fn commit_write<T: Serializable + Sync>(
     &self,
     slot: WritableSlot<'_>,
     data: &T,
     table: &TableHandleRef,
   ) -> Result {
-    self.orchestrator.serialize_and_log(
-      self.state.get_id(),
-      table.get_id(),
-      self.current_version(),
-      slot,
-      data,
-    )?;
+    self
+      .orchestrator
+      .serialize_and_log(
+        self.state.get_id(),
+        table.get_id(),
+        self.current_version(),
+        slot,
+        data,
+      )
+      .await?;
     self.modified.fetch_or(true, Ordering::Relaxed);
     Ok(())
   }
 
-  fn alloc_slot(
+  async fn alloc_slot(
     &self,
     pointer: Pointer,
     table: &TableHandleRef,
   ) -> Result<crate::cache::WritableSlot<'_>> {
-    self.orchestrator.alloc(pointer, table)
+    self.orchestrator.alloc(pointer, table).await
   }
-  fn write_blob(&self, data: Vec<u8>) -> Result<crate::blob::BlobAppendGuard<'_>> {
-    self.orchestrator.write_blob(data)
+  async fn write_blob(&self, data: Vec<u8>) -> Result<crate::blob::BlobAppendGuard<'_>> {
+    self.orchestrator.write_blob(data).await
   }
 }
 impl<'a> CreatablePolicy for TxContext<'a> {
@@ -132,9 +136,10 @@ impl<'a> CreatablePolicy for TxContext<'a> {
   fn current_version(&self) -> TxId {
     self.state.current_version()
   }
-  fn resolve_conflict(&self, owner: TxId) -> ResolvedConflict {
+  async fn resolve_conflict(&self, owner: TxId) -> ResolvedConflict {
     self
       .orchestrator
       .resolve_conflict(owner, self.state.get_id())
+      .await
   }
 }
