@@ -88,7 +88,7 @@ impl<T> SlotPool<T> {
     }
   }
 
-  #[cfg(test)]
+  #[cfg(all(test, not(loom)))]
   pub fn get(&self, key: u64) -> Option<&T> {
     if key & 1 != 0 {
       let index = key as usize >> 1;
