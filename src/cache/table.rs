@@ -5,7 +5,6 @@ use std::{
   sync::{Mutex, MutexGuard},
 };
 
-use crossbeam_utils::Backoff;
 use hashbrown::Equivalent;
 
 use super::{CacheNode, Evicted, GetOrEvicted};
@@ -372,14 +371,7 @@ impl MappingTable {
   pub fn try_acquire(&self, table_id: TableId, pointer: Pointer) -> Option<Acquired<'_>> {
     let key = (table_id, pointer);
     let selected = self.select_shard(key);
-    let backoff = Backoff::new();
-    while !backoff.is_completed() {
-      if let Some(acquired) = self.try_acquire_once(selected, key) {
-        return Some(acquired);
-      };
-      backoff.snooze();
-    }
-    None
+    self.try_acquire_once(selected, key)
   }
 
   /**
@@ -389,31 +381,27 @@ impl MappingTable {
    * slot and return an eviction guard so the caller can populate the slot before
    * committing the mapping.
    */
-  pub fn acquire(&self, table_id: TableId, pointer: Pointer) -> Acquired<'_> {
+  pub async fn acquire(&self, table_id: TableId, pointer: Pointer) -> Acquired<'_> {
     let key = (table_id, pointer);
     let selected = self.select_shard(key);
-    let backoff = Backoff::new();
     loop {
-      while !backoff.is_completed() {
-        if let Some(acquired) = self.try_acquire_once(selected, key) {
-          return acquired;
-        };
-        backoff.snooze();
+      if let Some(acquired) = self.try_acquire_once(selected, key) {
+        return acquired;
       }
 
-      backoff.reset();
       if let Some(maybe_acquired) = selected
         .parker
-        .park_or_cancel(|| self.try_acquire_or_block(selected, key))
+        .poll_with(|| self.try_acquire_or_block(selected, key))
+        .await
       {
         match maybe_acquired {
           MaybeAcquired::Acquired(acquired) => return acquired,
           // Parked only after the shard parker is canceled: a waker left queued there
           // could absorb the slot wake that this key's owner is waiting for.
-          MaybeAcquired::Failed(parker) => parker.park(),
+          MaybeAcquired::Failed(parker) => parker.park().await,
         }
         continue;
-      };
+      }
 
       if let Some(parker) = self.resolve_blocked(selected, &key) {
         parker.wake_all();

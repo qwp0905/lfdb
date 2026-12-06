@@ -26,23 +26,23 @@ pub enum WriteOp {
 /**
  * Copy the old leaf record into the data-entry version chain.
  */
-fn copy_old_record<Policy: WritablePolicy + Sync>(
+async fn copy_old_record<Policy: WritablePolicy + Sync>(
   policy: &Policy,
   entry_ptr: Pointer,
   old: VersionRecord,
   table: &TableHandleRef,
 ) -> Result {
-  let slot = policy.fetch_slot(entry_ptr, table)?.for_write();
+  let slot = policy.fetch_slot(entry_ptr, table).await?.for_write().await;
   let mut entry = slot.as_page().deserialize::<DataEntry>()?;
   if entry.is_available(&old) {
     entry.attach_front(old);
-    policy.commit_write(slot, &entry, table)?;
+    policy.commit_write(slot, &entry, table).await?;
     return Ok(());
   }
 
-  let new_entry_ptr = policy.commit_alloc(&entry, table)?;
+  let new_entry_ptr = policy.commit_alloc(&entry, table).await?;
   let new_entry = DataEntry::init(old, Some(new_entry_ptr));
-  policy.commit_write(slot, &new_entry, table)?;
+  policy.commit_write(slot, &new_entry, table).await?;
   Ok(())
 }
 
@@ -52,7 +52,7 @@ fn copy_old_record<Policy: WritablePolicy + Sync>(
  * been serialized/logged, so a filled blob segment cannot become readonly and
  * GC-visible in the gap.
  */
-fn create_record<Policy: WritablePolicy>(
+async fn create_record<Policy: WritablePolicy>(
   policy: &Policy,
   op: WriteOp,
 ) -> Result<(RecordData, MaybeBlobGuard<'_>)> {
@@ -62,7 +62,7 @@ fn create_record<Policy: WritablePolicy>(
   if data.len() <= LARGE_VALUE {
     return Ok((RecordData::Data(data), None));
   }
-  let guard = policy.write_blob(data)?;
+  let guard = policy.write_blob(data).await?;
   let data = RecordData::Blob(guard.get_id(), guard.get_offset(), guard.get_len());
   Ok((data, Some(guard)))
 }
@@ -72,10 +72,10 @@ enum CompleteLeafOnce<'a> {
   Break(MaybeBlobGuard<'a>),
   Split(StaticKey, Pointer, MaybeBlobGuard<'a>),
 }
-fn complete_leaf_once<'a, Policy: CreatablePolicy + Sync>(
+async fn complete_leaf_once<'a, Policy: CreatablePolicy + Sync>(
   policy: &'a Policy,
   leaf: &mut LeafNode,
-  key: StaticKeyRef,
+  key: StaticKeyRef<'_>,
   operation: WriteOp,
   entry_ptr: Pointer,
   table: &TableHandleRef,
@@ -86,7 +86,7 @@ fn complete_leaf_once<'a, Policy: CreatablePolicy + Sync>(
     FindSlotResult::Insert(_) => unreachable!(),
   };
 
-  let (record, guard) = create_record(policy, operation)?;
+  let (record, guard) = create_record(policy, operation).await?;
 
   let new_record =
     VersionRecord::new(policy.current_owner(), policy.current_version(), record);
@@ -98,7 +98,7 @@ fn complete_leaf_once<'a, Policy: CreatablePolicy + Sync>(
   };
 
   let mid_key = split.top().clone();
-  let split_ptr = policy.commit_alloc(&split.into_node(), table)?;
+  let split_ptr = policy.commit_alloc(&split.into_node(), table).await?;
 
   leaf.set_next(mid_key.clone(), split_ptr);
   Ok(CompleteLeafOnce::Split(mid_key, split_ptr, guard))
@@ -126,12 +126,12 @@ impl<'a> LeafCompletion<'a> {
   }
 }
 
-fn complete_leaf<Policy: CreatablePolicy + Sync>(
+async fn complete_leaf<Policy: CreatablePolicy + Sync>(
   policy: &Policy,
   mut leaf_ptr: Pointer,
   table: &TableHandleRef,
-  must_apply: LeafCompletion,
-  buffered: &mut VecDeque<LeafCompletion>,
+  must_apply: LeafCompletion<'_>,
+  buffered: &mut VecDeque<LeafCompletion<'_>>,
 ) -> Result<(Vec<(StaticKey, Pointer)>, Pointer)> {
   let mut splitted = Vec::new();
   let LeafCompletion {
@@ -143,10 +143,10 @@ fn complete_leaf<Policy: CreatablePolicy + Sync>(
 
   loop {
     let mut guards = Vec::new();
-    let slot = policy.fetch_slot(leaf_ptr, table)?.for_write();
+    let slot = policy.fetch_slot(leaf_ptr, table).await?.for_write().await;
     let mut node = slot.as_page().deserialize::<BTreeNode>()?;
     let leaf = node.as_leaf_mut()?;
-    match complete_leaf_once(policy, leaf, &key, operation, entry_ptr, table)? {
+    match complete_leaf_once(policy, leaf, &key, operation, entry_ptr, table).await? {
       CompleteLeafOnce::Move(p, op) => {
         (leaf_ptr, operation) = (p, op);
         continue;
@@ -167,7 +167,7 @@ fn complete_leaf<Policy: CreatablePolicy + Sync>(
         key,
         operation,
       } = completion;
-      match complete_leaf_once(policy, leaf, &key, operation, entry_ptr, table)? {
+      match complete_leaf_once(policy, leaf, &key, operation, entry_ptr, table).await? {
         CompleteLeafOnce::Move(_, _) => unreachable!(),
         CompleteLeafOnce::Break(guard) => guards.push((insert_guard, guard)),
         CompleteLeafOnce::Split(k, p, guard) => {
@@ -176,12 +176,12 @@ fn complete_leaf<Policy: CreatablePolicy + Sync>(
         }
       };
     }
-    policy.commit_write(slot, &node, table)?;
+    policy.commit_write(slot, &node, table).await?;
     return Ok((splitted, leaf_ptr));
   }
 }
 
-pub fn copy_and_update<'a, Policy: CreatablePolicy + Sync>(
+pub async fn copy_and_update<'a, Policy: CreatablePolicy + Sync>(
   policy: &Policy,
   leaf_ptr: Pointer,
   table: &TableHandleRef,
@@ -197,8 +197,12 @@ pub fn copy_and_update<'a, Policy: CreatablePolicy + Sync>(
       operation,
     } = copy_old;
     let entry_ptr = match entry_ptr {
-      Some(p) => copy_old_record(policy, p, old, table).map(|_| p)?,
-      None => policy.commit_alloc(&DataEntry::init(old, None), table)?,
+      Some(p) => copy_old_record(policy, p, old, table).await.map(|_| p)?,
+      None => {
+        policy
+          .commit_alloc(&DataEntry::init(old, None), table)
+          .await?
+      }
     };
     records.push_back(LeafCompletion::new(insert_guard, entry_ptr, key, operation));
   }
@@ -206,13 +210,13 @@ pub fn copy_and_update<'a, Policy: CreatablePolicy + Sync>(
   let mut splitted = Vec::new();
   let mut ptr = leaf_ptr;
   while let Some(completion) = records.pop_front() {
-    let (s, p) = complete_leaf(policy, ptr, table, completion, &mut records)?;
+    let (s, p) = complete_leaf(policy, ptr, table, completion, &mut records).await?;
     splitted.extend(s);
     ptr = p;
   }
   let splitted_count = splitted.len();
   for (k, p) in splitted {
-    propagate_split(policy, k, p, stack.clone(), table, stack.len())?;
+    propagate_split(policy, k, p, stack.clone(), table, stack.len()).await?;
   }
   Ok(splitted_count)
 }
@@ -272,16 +276,16 @@ impl<'a> CopyOld<'a> {
 
 type MaybeBlobGuard<'a> = Option<BlobAppendGuard<'a>>;
 
-fn apply_operation<'a, Policy: CreatablePolicy + Sync>(
+async fn apply_operation<'a, Policy: CreatablePolicy + Sync>(
   policy: &'a Policy,
   node: &mut LeafNode,
-  key: StaticKeyRef,
+  key: StaticKeyRef<'_>,
   op: WriteOp,
   table: &TableHandleRef,
   pos: usize,
   found: bool,
 ) -> Result<(Option<(StaticKey, Pointer)>, MaybeBlobGuard<'a>)> {
-  let (record, guard) = create_record(policy, op)?;
+  let (record, guard) = create_record(policy, op).await?;
   let new_record =
     VersionRecord::new(policy.current_owner(), policy.current_version(), record);
   if found {
@@ -295,7 +299,7 @@ fn apply_operation<'a, Policy: CreatablePolicy + Sync>(
   };
 
   let mid_key = split.top().clone();
-  let split_ptr = policy.commit_alloc(&split.into_node(), table)?;
+  let split_ptr = policy.commit_alloc(&split.into_node(), table).await?;
 
   node.set_next(mid_key.clone(), split_ptr);
   Ok((Some((mid_key, split_ptr)), guard))
@@ -308,11 +312,11 @@ enum TryAppendAtLeaf<'a> {
   Split(StaticKey, Pointer, MaybeBlobGuard<'a>),
   CopyOld(CopyOld<'a>),
 }
-fn try_append_at_leaf_once<'a, Policy: CreatablePolicy + Sync>(
+async fn try_append_at_leaf_once<'a, Policy: CreatablePolicy + Sync>(
   policy: &'a Policy,
   leaf: &mut LeafNode,
   table: &'a TableHandleRef,
-  key: StaticKeyRef,
+  key: StaticKeyRef<'_>,
   op: WriteOp,
   create: bool,
 ) -> Result<TryAppendAtLeaf<'a>> {
@@ -342,7 +346,7 @@ fn try_append_at_leaf_once<'a, Policy: CreatablePolicy + Sync>(
     }
   };
 
-  match apply_operation(policy, leaf, key, op, table, pos, found)? {
+  match apply_operation(policy, leaf, key, op, table, pos, found).await? {
     (None, g) => Ok(TryAppendAtLeaf::Break(g)),
     (Some((k, p)), g) => Ok(TryAppendAtLeaf::Split(k, p, g)),
   }
@@ -379,11 +383,11 @@ enum TryAppendAtLeafInit<'a, 'b> {
   Split(StaticKey, Pointer, MaybeBlobGuard<'a>, LeafNode),
 }
 
-fn try_append_at_leaf_init<'a, 'b, Policy: CreatablePolicy + Sync>(
+async fn try_append_at_leaf_init<'a, 'b, Policy: CreatablePolicy + Sync>(
   policy: &'a Policy,
   leaf: LeafNodeView<'b>,
   table: &'a TableHandleRef,
-  key: StaticKeyRef,
+  key: StaticKeyRef<'_>,
   op: WriteOp,
   create: bool,
 ) -> Result<TryAppendAtLeafInit<'a, 'b>> {
@@ -411,13 +415,13 @@ fn try_append_at_leaf_init<'a, 'b, Policy: CreatablePolicy + Sync>(
     }
   };
 
-  match apply_operation(policy, &mut leaf, key, op, table, pos, found)? {
+  match apply_operation(policy, &mut leaf, key, op, table, pos, found).await? {
     (None, g) => Ok(TryAppendAtLeafInit::Break(g, leaf)),
     (Some((k, p)), g) => Ok(TryAppendAtLeafInit::Split(k, p, g, leaf)),
   }
 }
 
-pub fn append_or_reserve_at_leaf<'a, Policy: CreatablePolicy + Sync>(
+pub async fn append_or_reserve_at_leaf<'a, Policy: CreatablePolicy + Sync>(
   policy: &'a Policy,
   leaf_ptr: Pointer,
   must_apply: KeyPair,
@@ -432,43 +436,43 @@ pub fn append_or_reserve_at_leaf<'a, Policy: CreatablePolicy + Sync>(
   let mut copy_old = Vec::new();
   let mut guards = Vec::new();
 
-  let slot = policy.fetch_slot(leaf_ptr, table)?.for_write();
+  let slot = policy.fetch_slot(leaf_ptr, table).await?.for_write().await;
   let leaf = slot.as_page().view::<BTreeNodeView>()?.into_leaf()?;
   let KeyPair(key, op, create) = must_apply;
 
-  let maybe_owned = match try_append_at_leaf_init(policy, leaf, table, &key, op, create)?
-  {
-    TryAppendAtLeafInit::NotFound(l) => MaybeOwned::Borrowed(l),
-    TryAppendAtLeafInit::Move(p, op) => {
-      return Ok(AppendOrReserve::Move(p, KeyPair(key, op, create)))
-    }
-    TryAppendAtLeafInit::Conflict(i, op) => {
-      return Ok(AppendOrReserve::Conflict {
-        owner: i,
-        resume: KeyPair(key, op, create),
-        copy_old,
-        splitted,
-        _guards: guards,
-      })
-    }
-    TryAppendAtLeafInit::CopyOld(g, ep, old, l, op) => {
-      let cmd = CopyOld::new(g, ep, old.into_owned_with(slot.as_page()), op);
-      copy_old.push((key, cmd));
-      MaybeOwned::Borrowed(l)
-    }
-    TryAppendAtLeafInit::Break(g, l) => {
-      guards.extend(g);
-      MaybeOwned::Owned(l)
-    }
-    TryAppendAtLeafInit::Split(k, p, g, l) => {
-      splitted.push((k, p));
-      guards.extend(g);
-      MaybeOwned::Owned(l)
-    }
-  };
+  let maybe_owned =
+    match try_append_at_leaf_init(policy, leaf, table, &key, op, create).await? {
+      TryAppendAtLeafInit::NotFound(l) => MaybeOwned::Borrowed(l),
+      TryAppendAtLeafInit::Move(p, op) => {
+        return Ok(AppendOrReserve::Move(p, KeyPair(key, op, create)))
+      }
+      TryAppendAtLeafInit::Conflict(i, op) => {
+        return Ok(AppendOrReserve::Conflict {
+          owner: i,
+          resume: KeyPair(key, op, create),
+          copy_old,
+          splitted,
+          _guards: guards,
+        })
+      }
+      TryAppendAtLeafInit::CopyOld(g, ep, old, l, op) => {
+        let cmd = CopyOld::new(g, ep, old.into_owned_with(slot.as_page()), op);
+        copy_old.push((key, cmd));
+        MaybeOwned::Borrowed(l)
+      }
+      TryAppendAtLeafInit::Break(g, l) => {
+        guards.extend(g);
+        MaybeOwned::Owned(l)
+      }
+      TryAppendAtLeafInit::Split(k, p, g, l) => {
+        splitted.push((k, p));
+        guards.extend(g);
+        MaybeOwned::Owned(l)
+      }
+    };
   let Some(others) = others else {
     if let MaybeOwned::Owned(leaf) = maybe_owned {
-      policy.commit_write(slot, &leaf.into_node(), table)?;
+      policy.commit_write(slot, &leaf.into_node(), table).await?;
     }
     return Ok(AppendOrReserve::Done {
       copy_old,
@@ -484,7 +488,7 @@ pub fn append_or_reserve_at_leaf<'a, Policy: CreatablePolicy + Sync>(
   while let Some(KeyPair(key, op, create)) =
     others.pop_if(|k| leaf.get_next_key().is_none_or(|r| k < r))
   {
-    match try_append_at_leaf_once(policy, &mut leaf, table, &key, op, create)? {
+    match try_append_at_leaf_once(policy, &mut leaf, table, &key, op, create).await? {
       TryAppendAtLeaf::NotFound => {}
       TryAppendAtLeaf::Break(g) => {
         guards.extend(g);
@@ -492,7 +496,7 @@ pub fn append_or_reserve_at_leaf<'a, Policy: CreatablePolicy + Sync>(
       }
       TryAppendAtLeaf::Conflict(i, op) => {
         if modified {
-          policy.commit_write(slot, &leaf.into_node(), table)?;
+          policy.commit_write(slot, &leaf.into_node(), table).await?;
         }
         return Ok(AppendOrReserve::Conflict {
           owner: i,
@@ -511,7 +515,7 @@ pub fn append_or_reserve_at_leaf<'a, Policy: CreatablePolicy + Sync>(
     };
   }
   if modified {
-    policy.commit_write(slot, &leaf.into_node(), table)?;
+    policy.commit_write(slot, &leaf.into_node(), table).await?;
   }
   Ok(AppendOrReserve::Done {
     copy_old,
@@ -520,8 +524,11 @@ pub fn append_or_reserve_at_leaf<'a, Policy: CreatablePolicy + Sync>(
   })
 }
 
-pub fn resolve_conflict<Policy: CreatablePolicy>(policy: &Policy, owner: TxId) -> Result {
-  match policy.resolve_conflict(owner) {
+pub async fn resolve_conflict<Policy: CreatablePolicy>(
+  policy: &Policy,
+  owner: TxId,
+) -> Result {
+  match policy.resolve_conflict(owner).await {
     ResolvedConflict::Closed => {
       if policy.is_aborted(owner) {
         return Ok(());

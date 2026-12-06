@@ -1,3 +1,5 @@
+use std::future::Future;
+
 use crate::{
   blob::{BlobAppendGuard, BlobId, BlobLen, BlobOffset},
   cache::{CachedSlot, WritableSlot},
@@ -26,13 +28,13 @@ pub trait ReadonlyPolicy {
     blob_id: BlobId,
     offset: BlobOffset,
     len: BlobLen,
-  ) -> Result<AlignedBuf>;
+  ) -> impl Future<Output = Result<AlignedBuf>> + Send;
 
   fn fetch_slot(
     &self,
     pointer: Pointer,
     table: &TableHandleRef,
-  ) -> Result<CachedSlot<'_>>;
+  ) -> impl Future<Output = Result<CachedSlot<'_>>> + Send;
 
   /**
    * Common MVCC visibility rule shared by all read policies. Implementations
@@ -63,7 +65,7 @@ impl<Policy: ReadonlyPolicy> ReadonlyPolicy for &Policy {
     &self,
     pointer: Pointer,
     table: &TableHandleRef,
-  ) -> Result<CachedSlot<'_>> {
+  ) -> impl Future<Output = Result<CachedSlot<'_>>> + Send {
     (*self).fetch_slot(pointer, table)
   }
   fn read_blob(
@@ -71,7 +73,7 @@ impl<Policy: ReadonlyPolicy> ReadonlyPolicy for &Policy {
     blob_id: BlobId,
     offset: BlobOffset,
     len: BlobLen,
-  ) -> Result<AlignedBuf> {
+  ) -> impl Future<Output = Result<AlignedBuf>> + Send {
     (*self).read_blob(blob_id, offset, len)
   }
 }
@@ -84,25 +86,28 @@ impl<Policy: ReadonlyPolicy> ReadonlyPolicy for &Policy {
  * WAL.
  */
 pub trait WritablePolicy: ReadonlyPolicy {
-  fn write_blob(&self, data: Vec<u8>) -> Result<BlobAppendGuard<'_>>;
-  fn commit_write<T: Serializable>(
+  fn write_blob(
+    &self,
+    data: Vec<u8>,
+  ) -> impl Future<Output = Result<BlobAppendGuard<'_>>> + Send;
+  fn commit_write<T: Serializable + Sync>(
     &self,
     slot: WritableSlot<'_>,
     data: &T,
     table: &TableHandleRef,
-  ) -> Result;
+  ) -> impl Future<Output = Result> + Send;
   fn alloc_slot(
     &self,
     pointer: Pointer,
     table: &TableHandleRef,
-  ) -> Result<WritableSlot<'_>>;
+  ) -> impl Future<Output = Result<WritableSlot<'_>>> + Send;
 
   /**
    * Reused pointers may still have existing disk contents, so fetch through the
    * normal read path. Newly allocated file-end pointers have no meaningful old
    * contents and can be allocated in cache without a disk read.
    */
-  fn commit_alloc<T: Serializable + Sync>(
+  async fn commit_alloc<T: Serializable + Sync>(
     &self,
     data: &T,
     table: &TableHandleRef,
@@ -110,34 +115,32 @@ pub trait WritablePolicy: ReadonlyPolicy {
   where
     Self: Sync,
   {
-    let ptr = table.free().alloc();
-    let Err(err) = self
-      .alloc_slot(ptr, table)
-      .and_then(|slot| self.commit_write(slot, data, table))
-    else {
-      return Ok(ptr);
-    };
-    table.free().dealloc(ptr);
-    Err(err)
+    let free = table.free().alloc();
+    let slot = self.alloc_slot(*free, table).await?;
+    self.commit_write(slot, data, table).await?;
+    Ok(free.take())
   }
 }
 impl<Policy: WritablePolicy> WritablePolicy for &Policy {
-  fn write_blob(&self, data: Vec<u8>) -> Result<BlobAppendGuard<'_>> {
+  fn write_blob(
+    &self,
+    data: Vec<u8>,
+  ) -> impl Future<Output = Result<BlobAppendGuard<'_>>> + Send {
     (*self).write_blob(data)
   }
-  fn commit_write<T: Serializable>(
+  fn commit_write<T: Serializable + Sync>(
     &self,
     slot: WritableSlot<'_>,
     data: &T,
     table: &TableHandleRef,
-  ) -> Result {
+  ) -> impl Future<Output = Result> + Send {
     (*self).commit_write(slot, data, table)
   }
   fn alloc_slot(
     &self,
     pointer: Pointer,
     table: &TableHandleRef,
-  ) -> Result<WritableSlot<'_>> {
+  ) -> impl Future<Output = Result<WritableSlot<'_>>> + Send {
     (*self).alloc_slot(pointer, table)
   }
 }
@@ -157,10 +160,16 @@ pub enum ResolvedConflict {
 pub trait CreatablePolicy: WritablePolicy {
   fn current_owner(&self) -> TxId;
   fn current_version(&self) -> TxId;
-  fn resolve_conflict(&self, owner: TxId) -> ResolvedConflict;
+  fn resolve_conflict(
+    &self,
+    owner: TxId,
+  ) -> impl Future<Output = ResolvedConflict> + Send;
 }
 impl<Policy: CreatablePolicy> CreatablePolicy for &Policy {
-  fn resolve_conflict(&self, owner: TxId) -> ResolvedConflict {
+  fn resolve_conflict(
+    &self,
+    owner: TxId,
+  ) -> impl Future<Output = ResolvedConflict> + Send {
     (*self).resolve_conflict(owner)
   }
   fn current_owner(&self) -> TxId {

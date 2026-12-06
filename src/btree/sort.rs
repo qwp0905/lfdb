@@ -1,4 +1,4 @@
-use std::cmp::Ordering;
+use std::{cmp::Ordering, future::Future};
 
 use crate::{Result, VecRef};
 
@@ -23,11 +23,13 @@ pub trait MergeSortable {
    * tombstones in the stream so they can shadow older values for the same key;
    * callers that need only live key/value pairs can use `get_next_pair`.
    */
-  fn try_next(&mut self) -> Result<Option<(VecRef, ScannedItem)>>;
+  fn try_next(
+    &mut self,
+  ) -> impl Future<Output = Result<Option<(VecRef, ScannedItem)>>> + Send;
 
-  fn get_next_pair(&mut self) -> Result<Option<(VecRef, VecRef)>> {
+  async fn get_next_pair(&mut self) -> Result<Option<(VecRef, VecRef)>> {
     loop {
-      match self.try_next()? {
+      match self.try_next().await? {
         Some((k, ScannedItem::Present(v))) => return Ok(Some((k, v))),
         None => return Ok(None),
         Some((_, ScannedItem::Deleted)) => continue,
@@ -76,12 +78,12 @@ impl<T, R> MergeSorted<T, R> {
 }
 impl<T, R> MergeSortable for MergeSorted<T, R>
 where
-  T: MergeSortable,
-  R: MergeSortable,
+  T: MergeSortable + Send,
+  R: MergeSortable + Send,
 {
-  fn try_next(&mut self) -> Result<Option<(VecRef, ScannedItem)>> {
+  async fn try_next(&mut self) -> Result<Option<(VecRef, ScannedItem)>> {
     let (primary, primary_buffered, secondary, secondary_buffered) = match &mut self.set {
-      SortedSet::Single(sorted) => return sorted.try_next(),
+      SortedSet::Single(sorted) => return sorted.try_next().await,
       SortedSet::Merged {
         primary,
         primary_buffered,
@@ -92,11 +94,11 @@ where
 
     let primary_kv = match primary_buffered.take() {
       Some(kv) => Some(kv),
-      None => primary.try_next()?,
+      None => primary.try_next().await?,
     };
     let secondary_kv = match secondary_buffered.take() {
       Some(kv) => Some(kv),
-      None => secondary.try_next()?,
+      None => secondary.try_next().await?,
     };
 
     let (k_p, v_p, k_s, v_s) = match (primary_kv, secondary_kv) {

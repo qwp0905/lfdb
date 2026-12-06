@@ -7,7 +7,7 @@ use crate::{
   table::TableHandleRef,
   utils::{just_drop, SBox},
   wal::{DurabilityGuard, WriteSeq},
-  Result,
+  Error, Result,
 };
 
 /**
@@ -41,12 +41,12 @@ impl<'a> CachedSlot<'a> {
       page: self.core.get_block(self.block_id).load_page(),
     }
   }
-  pub fn for_write<'b>(self) -> WritableSlot<'b>
+  pub async fn for_write<'b>(self) -> WritableSlot<'b>
   where
     'a: 'b,
   {
     let block = self.core.get_block(self.block_id);
-    let latch = block.latch();
+    let latch = block.latch().await;
     WritableSlot {
       pointer: block.get_pointer(),
       target: WriteTarget::Cached {
@@ -118,7 +118,7 @@ impl<'a> WritableSlot<'a> {
     self.pointer
   }
 
-  pub unsafe fn commit_unchecked(self, data: &[u8], write_seq: WriteSeq) -> Result {
+  pub async unsafe fn commit_unchecked(self, data: &[u8], write_seq: WriteSeq) -> Result {
     match self.target {
       WriteTarget::Cached {
         mut latch, _token, ..
@@ -134,16 +134,17 @@ impl<'a> WritableSlot<'a> {
         table
           .disk()
           .write_async_with(self.pointer, static_ref, just_drop(page))
-          .wait_flatten()?;
+          .await
+          .map_err(Error::IO)?;
         self.core.mark_dirty_table(&table);
       }
     };
     Ok(())
   }
 
-  pub fn commit_with<F>(self, f: F) -> Result
+  pub async fn commit_with<F>(self, f: F) -> Result
   where
-    F: FnOnce(PageMut<PAGE_SIZE>) -> Result<DurabilityGuard<'a>>,
+    F: AsyncFnOnce(PageMut<PAGE_SIZE>) -> Result<DurabilityGuard<'a>>,
   {
     // The guard has to outlive the install. Once it drops, a checkpoint boundary can
     // pass this record, so a page that is not dirty by then would be left out of
@@ -153,19 +154,20 @@ impl<'a> WritableSlot<'a> {
         mut latch, _token, ..
       } => {
         let mut shadow = self.core.allocate_page();
-        let guard = f(shadow.as_page_mut())?;
+        let guard = f(shadow.as_page_mut()).await?;
         latch.apply(shadow, guard.get_write_seq());
         Ok(())
       }
       WriteTarget::Temp { mut page, table } => {
-        let guard = f(page.as_page_mut())?;
-        self.core.ensure_durability(guard.get_write_seq())?;
+        let guard = f(page.as_page_mut()).await?;
+        self.core.ensure_durability(guard.get_write_seq()).await?;
         // SAFETY: the callback owns `page` until the write completes.
         let static_ref = unsafe { page.as_page().into_static() };
         table
           .disk()
           .write_async_with(self.pointer, static_ref, just_drop(page))
-          .wait_flatten()?;
+          .await
+          .map_err(Error::IO)?;
         self.core.mark_dirty_table(&table);
         Ok(())
       }
