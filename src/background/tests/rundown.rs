@@ -5,6 +5,7 @@ use std::{
 };
 
 use super::*;
+use crate::background::block_on;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -17,7 +18,7 @@ fn spawn_close(protection: &Arc<RundownProtection>) -> mpsc::Receiver<()> {
   let (tx, rx) = mpsc::channel();
   let protection = protection.clone();
   thread::spawn(move || {
-    protection.close();
+    block_on(protection.close());
     let _ = tx.send(());
   });
   rx
@@ -47,7 +48,7 @@ fn close_without_guards_returns() {
 #[test]
 fn closed_protection_refuses_guards() {
   let protection = Arc::new(RundownProtection::new());
-  protection.close();
+  block_on(protection.close());
   assert!(protection.protect().is_none());
   assert!(protection.protect_owned().is_none());
 }
@@ -105,6 +106,6 @@ fn try_close_succeeds_only_without_guards() {
 #[test]
 fn repeated_close_returns() {
   let protection = Arc::new(RundownProtection::new());
-  protection.close();
+  block_on(protection.close());
   finished(&spawn_close(&protection));
 }

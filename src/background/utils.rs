@@ -1,33 +1,11 @@
 use std::{
   panic::{catch_unwind, AssertUnwindSafe},
   process::abort,
-  sync::{Arc, Mutex},
+  sync::Mutex,
   thread::{current, Builder, JoinHandle},
 };
 
 use crate::utils::{error, ShortenedMutex};
-
-/**
- * Small utility types shared by background runtime implementations.
- *
- * This module defines the message protocol sent to background runtimes and the
- * handler wrappers used to move user-provided functions into worker threads.
- */
-pub struct SharedFn<'a, T, R>(Arc<dyn Fn(T) -> R + Send + Sync + 'a>);
-impl<'a, T, R> SharedFn<'a, T, R> {
-  pub fn new(f: impl Fn(T) -> R + Send + Sync + 'a) -> Self {
-    Self(Arc::new(f))
-  }
-  #[inline]
-  pub fn call(&self, v: T) -> R {
-    (self.0)(v)
-  }
-}
-impl<'a, T, R> Clone for SharedFn<'a, T, R> {
-  fn clone(&self) -> Self {
-    Self(Arc::clone(&self.0))
-  }
-}
 
 /**
  * One-shot storage for a background thread join handle.
@@ -39,7 +17,7 @@ impl<'a, T, R> Clone for SharedFn<'a, T, R> {
  */
 pub struct ThreadSlot<T = ()>(Mutex<Option<JoinHandle<T>>>);
 impl<T> ThreadSlot<T> {
-  pub const fn new(handle: JoinHandle<T>) -> Self {
+  pub fn new(handle: JoinHandle<T>) -> Self {
     Self(Mutex::new(Some(handle)))
   }
 
