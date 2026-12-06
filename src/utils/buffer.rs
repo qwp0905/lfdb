@@ -105,6 +105,8 @@ impl<'a> OffsetReader<'a> {
     self.len <= self.offset
   }
 }
+unsafe impl<'a> Send for OffsetReader<'a> {}
+unsafe impl<'a> Sync for OffsetReader<'a> {}
 
 /**
  * Sequential writer over a byte buffer.
@@ -167,6 +169,8 @@ impl<'a> OffsetWriter<'a> {
     self.offset
   }
 }
+unsafe impl<'a> Send for OffsetWriter<'a> {}
+unsafe impl<'a> Sync for OffsetWriter<'a> {}
 
 #[cfg(all(test, not(loom)))]
 #[path = "tests/buffer.rs"]

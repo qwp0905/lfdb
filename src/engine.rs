@@ -1,18 +1,16 @@
 use std::{
   collections::HashMap,
-  num::NonZero,
   panic::{RefUnwindSafe, UnwindSafe},
   sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
   },
-  thread::available_parallelism,
   time::Instant,
 };
 
 use super::EngineConfig;
 use crate::{
-  background::{EventBus, ThreadBuilder},
+  background::{block_on, EventBus, Select},
   blob::BlobStorage,
   cache::{BlockCache, BlockCacheConfig},
   disk::{DiskBackend, IOPool, Pointer},
@@ -47,7 +45,7 @@ pub struct Engine {
   metrics_registry: Arc<MetricsRegistry>,
 }
 impl Engine {
-  pub fn bootstrap<B>(backend: B, config: &EngineConfig) -> Result<Self>
+  async fn __bootstrap<B>(backend: B, config: &EngineConfig) -> Result<Self>
   where
     B: DiskBackend + 'static,
   {
@@ -60,7 +58,8 @@ impl Engine {
     info!("start engine");
 
     let io_pool =
-      IOPool::with_backend(backend, config.base_path.as_ref(), metrics_registry.clone())?
+      IOPool::with_backend(backend, config.base_path.as_ref(), metrics_registry.clone())
+        .await?
         .to_arc();
 
     let wal_config = WALConfig {
@@ -86,10 +85,10 @@ impl Engine {
       flush_factor: config.checkpoint_flush_factor,
     };
 
-    let Some(mut manifest) = load_manifest(&io_pool)? else {
+    let Some(mut manifest) = load_manifest(&io_pool).await? else {
       info!("engine initial state.");
 
-      let (tables, metadata) = TableMapper::open_new(io_pool.clone())?;
+      let (tables, metadata) = TableMapper::open_new(io_pool.clone()).await?;
       let tables = tables.to_arc();
 
       let wal = WriteAheadLog::init(
@@ -97,7 +96,8 @@ impl Engine {
         event_bus.clone(),
         io_pool.clone(),
         metrics_registry.clone(),
-      )?
+      )
+      .await?
       .to_arc();
 
       let block_cache =
@@ -108,7 +108,7 @@ impl Engine {
       let recorder = PageRecorder::new(wal.clone()).to_arc();
       let version_controller = VersionController::init(&event_bus);
 
-      initialize(&block_cache, &tables, &recorder, &version_controller, &blob)?;
+      initialize(&block_cache, &tables, &recorder, &version_controller, &blob).await?;
 
       let manifest = Manifest::new(
         PAGE_SIZE as u32,
@@ -116,8 +116,8 @@ impl Engine {
         SnapshotFormatVersion::CURRENT,
         WALFormatVersion::CURRENT,
       );
-      save_manifest(&io_pool, &manifest)?;
-      io_pool.sync_dir()?;
+      save_manifest(&io_pool, &manifest).await?;
+      io_pool.sync_dir().await?;
 
       let checkpoint = Checkpoint::new(
         wal.clone(),
@@ -176,13 +176,8 @@ impl Engine {
       return Err(Error::UnsupportedPageSize);
     }
 
-    let thread_count = available_parallelism().map(NonZero::get).unwrap_or(1);
-    let init_thread = ThreadBuilder::new()
-      .name("bootstrap")
-      .count(thread_count)
-      .pool();
-
-    let mut tables = TableMapper::open_exists(io_pool.clone(), &manifest.metadata_table)?;
+    let mut tables =
+      TableMapper::open_exists(io_pool.clone(), &manifest.metadata_table).await?;
 
     info!("trying to replay...");
     let (wal, replay) = WriteAheadLog::replay(
@@ -191,7 +186,8 @@ impl Engine {
       io_pool.clone(),
       metrics_registry.clone(),
       manifest.wal_version,
-    )?;
+    )
+    .await?;
     let wal = wal.to_arc();
 
     let block_cache =
@@ -200,14 +196,16 @@ impl Engine {
 
     let snapshot = match &replay.last_snapshot {
       Some(file) => {
-        let mut handle = io_pool.open_scan_io(file)?;
-        CheckpointSnapshot::read_from(&mut handle, manifest.snapshot_version)?
+        let mut handle = io_pool.open_scan_io(file).await?;
+        CheckpointSnapshot::read_from(&mut handle, manifest.snapshot_version).await?
       }
       None => CheckpointSnapshot::empty(),
     };
     let mut blob_metadata = snapshot.blob_metadata;
     blob_metadata.extend(replay.blob_handles);
-    let blob = BlobStorage::replay(blob_metadata, io_pool.clone(), wal.clone())?.to_arc();
+    let blob = BlobStorage::replay(blob_metadata, io_pool.clone(), wal.clone())
+      .await?
+      .to_arc();
 
     let recorder = PageRecorder::new(wal.clone()).to_arc();
     let version_controller = VersionController::replay(
@@ -224,23 +222,25 @@ impl Engine {
     let meta_table = tables.meta_table();
     let meta_table_id = meta_table.get_id();
 
-    let mut stream = {
-      let block_cache = block_cache.clone();
-      init_thread.stream(
-        move |(ptr, data, write_seq, table): (
-          Pointer,
-          Vec<u8>,
-          WriteSeq,
-          TableHandleRef,
-        )| unsafe {
-          // SAFETY: the image is already in the replayed WAL, and redo keeps one image per
-          // (table, pointer), so the block holds no other cached copy to conflict with.
-          block_cache
-            .alloc(ptr, &table)?
-            .commit_unchecked(&data, write_seq)
-        },
-      )
-    };
+    async fn apply_redo(
+      block_cache: &BlockCache,
+      ptr: Pointer,
+      data: Vec<u8>,
+      write_seq: WriteSeq,
+      table: TableHandleRef,
+    ) -> Result {
+      // SAFETY: the image is already in the replayed WAL, and redo keeps one image per
+      // (table, pointer), so the block holds no other cached copy to conflict with.
+      unsafe {
+        block_cache
+          .alloc(ptr, &table)
+          .await?
+          .commit_unchecked(&data, write_seq)
+          .await
+      }
+    }
+
+    let mut select = Select::with_capacity(replay.redo.len());
 
     let mut redo = HashMap::<(TableId, Pointer), (WriteSeq, Vec<u8>)>::new();
     for image in replay.redo {
@@ -257,12 +257,21 @@ impl Engine {
         .entry(meta_table_id)
         .and_modify(|v| *v = (*v).max(ptr))
         .or_insert(ptr);
-      stream.push((ptr, data, write_seq, meta_table.clone()));
+      select.push(apply_redo(
+        &block_cache,
+        ptr,
+        data,
+        write_seq,
+        meta_table.clone(),
+      ));
     }
-    stream.drain_all().collect::<Result>()?;
+    while let Some(result) = select.select().await {
+      result?;
+    }
 
     let mut handles = HashMap::new();
-    let found_handles = open_tables(&block_cache, &tables, &version_controller, &blob)?;
+    let found_handles =
+      open_tables(&block_cache, &tables, &version_controller, &blob).await?;
     for (table, metadata) in found_handles.handles.iter() {
       handles.insert(table.get_id(), (metadata.clone(), table.clone()));
     }
@@ -279,11 +288,22 @@ impl Engine {
         .entry(table_id)
         .and_modify(|v| *v = (*v).max(ptr))
         .or_insert(ptr);
-      stream.push((ptr, data, write_seq, handle.clone()));
+      select.push(apply_redo(
+        &block_cache,
+        ptr,
+        data,
+        write_seq,
+        handle.clone(),
+      ));
     }
-    stream.join().collect::<Result>()?;
+    while let Some(result) = select.select().await {
+      result?;
+    }
+    drop(select);
 
-    tables.replay(handles.into_values(), &manifest.metadata_table)?;
+    tables
+      .replay(handles.into_values(), &manifest.metadata_table)
+      .await?;
 
     let mut retired_meta = None;
     if !meta_table.get_version().is_current() {
@@ -294,7 +314,7 @@ impl Engine {
       );
 
       let metadata = tables.create_metadata(META_TABLE);
-      let migrated = tables.create_handle(&metadata)?;
+      let migrated = tables.create_handle(&metadata).await?;
       Compactor::run_offline(
         &block_cache,
         &version_controller,
@@ -303,7 +323,8 @@ impl Engine {
         &meta_table,
         &migrated,
         compaction_config.batch_size,
-      )?;
+      )
+      .await?;
       tables.replace_meta(migrated);
       manifest.metadata_table = metadata;
       retired_meta = Some(meta_table);
@@ -325,19 +346,13 @@ impl Engine {
       metrics_registry.clone(),
       checkpoint_config,
     );
-    checkpoint.run_manually()?;
+    checkpoint.run_manually().await?;
 
     manifest.snapshot_version = SnapshotFormatVersion::CURRENT;
     manifest.wal_version = WALFormatVersion::CURRENT;
-    save_manifest(&io_pool, &manifest)?;
+    save_manifest(&io_pool, &manifest).await?;
 
-    recovery(
-      block_cache.clone(),
-      recorder.clone(),
-      &tables,
-      max_used,
-      &init_thread,
-    )?;
+    recovery(block_cache.clone(), recorder.clone(), &tables, max_used).await?;
 
     let gc = GarbageCollector::new(
       block_cache.clone(),
@@ -384,12 +399,13 @@ impl Engine {
     // Restart may use a different WAL segment size/configuration. Rather than
     // validating and resizing old segment files for reuse, boot removes the replayed
     // files and lets the new WAL/preload configuration create fresh segments.
-    init_thread
-      .fork(replay.segments.into_iter(), |seg| seg.truncate())
-      .join()
-      .collect::<Result>()?;
-
-    init_thread.close();
+    let mut select = Select::with_capacity(replay.segments.len());
+    for segment in &replay.segments {
+      select.push(segment.truncate());
+    }
+    while let Some(result) = select.select().await {
+      result?;
+    }
 
     let event_loop = EventLoop::new(event_bus.clone(), checkpoint, gc, compactor);
     let orchestrator = TxOrchestrator::new(
@@ -410,6 +426,12 @@ impl Engine {
       available: AtomicBool::new(true),
       metrics_registry,
     })
+  }
+  pub fn bootstrap<B>(backend: B, config: &EngineConfig) -> Result<Self>
+  where
+    B: DiskBackend + 'static,
+  {
+    block_on(Self::__bootstrap(backend, config))
   }
 
   /**
@@ -440,7 +462,7 @@ impl Drop for Engine {
   fn drop(&mut self) {
     if self.available.fetch_and(false, Ordering::Relaxed) {
       info!("engine shutdown");
-      self.orchestrator.close();
+      block_on(self.orchestrator.close());
     }
   }
 }

@@ -78,7 +78,10 @@ impl RedoImage {
   }
 }
 
-pub fn replay(io_pool: &IOPool, _version: WALFormatVersion) -> Result<ReplayResult> {
+pub async fn replay(
+  io_pool: &IOPool,
+  _version: WALFormatVersion,
+) -> Result<ReplayResult> {
   let mut files = Vec::new();
   for file in io_pool.read_dir()? {
     let filename = PathBuf::from(file.file_name());
@@ -95,16 +98,16 @@ pub fn replay(io_pool: &IOPool, _version: WALFormatVersion) -> Result<ReplayResu
   let mut state = ReplayState::new();
 
   for path in files {
-    let mut segment = io_pool.open_scan_io(&path)?;
-    let len = segment.len()?;
+    let mut segment = io_pool.open_scan_io(&path).await?;
+    let len = segment.len().await?;
 
     while segment.get_offset() + (LogRecord::LEN_BYTES as u64) < len {
-      let byte_len = u16::from_le_bytes(segment.read_array()?) as usize;
+      let byte_len = u16::from_le_bytes(segment.read_array().await?) as usize;
       if segment.get_offset() + (byte_len as u64) > len {
         break;
       }
 
-      let buf = segment.read_to_vec(byte_len)?;
+      let buf = segment.read_to_vec(byte_len).await?;
       let Some(record) = LogRecord::read_from(&buf) else {
         break;
       };

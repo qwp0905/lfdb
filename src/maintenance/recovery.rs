@@ -12,7 +12,7 @@ use std::{
 use crossbeam_skiplist::{SkipMap, SkipSet};
 
 use crate::{
-  background::{AsyncTask, ThreadPool},
+  background::Select,
   blob::{BlobAppendGuard, BlobId, BlobLen, BlobOffset, BlobStorage},
   btree::{BTreeIndex, MergeSortable, ReadonlyPolicy, WritablePolicy},
   cache::BlockCache,
@@ -22,7 +22,7 @@ use crate::{
   page::AlignedBuf,
   table::{TableHandleRef, TableId, TableMapper, TableMetadata},
   transaction::PageRecorder,
-  utils::{debug, info, ChunkQueue, ShortenedMutex},
+  utils::{debug, info, ShortenedMutex},
   wal::{TxId, RESERVED_TX},
   Result,
 };
@@ -33,7 +33,7 @@ struct TableOpenPolicy<'a, R> {
   blob: &'a BlobStorage,
   recorder: R,
 }
-impl<'a, R> ReadonlyPolicy for TableOpenPolicy<'a, R> {
+impl<'a, R: Send + Sync> ReadonlyPolicy for TableOpenPolicy<'a, R> {
   fn is_aborted(&self, owner: TxId) -> bool {
     self.version_controller.is_aborted(owner)
   }
@@ -47,14 +47,14 @@ impl<'a, R> ReadonlyPolicy for TableOpenPolicy<'a, R> {
     false
   }
 
-  fn fetch_slot(
+  async fn fetch_slot(
     &self,
     pointer: Pointer,
     table: &TableHandleRef,
   ) -> Result<crate::cache::CachedSlot<'_>> {
-    self.block_cache.read(pointer, table)
+    self.block_cache.read(pointer, table).await
   }
-  fn read_blob(
+  async fn read_blob(
     &self,
     blob_id: BlobId,
     offset: BlobOffset,
@@ -63,13 +63,14 @@ impl<'a, R> ReadonlyPolicy for TableOpenPolicy<'a, R> {
     let blob = self
       .blob
       .get(blob_id)
+      .await
       .unwrap_or_else(|| unreachable!("blob id {blob_id} must exists"));
-    blob.read_at(offset, len)
+    blob.read_at(offset, len).await
   }
 }
 
 impl<'a> WritablePolicy for TableOpenPolicy<'a, &'a PageRecorder> {
-  fn commit_write<T: crate::objects::Serializable>(
+  async fn commit_write<T: crate::objects::Serializable>(
     &self,
     slot: crate::cache::WritableSlot<'_>,
     data: &T,
@@ -78,22 +79,23 @@ impl<'a> WritablePolicy for TableOpenPolicy<'a, &'a PageRecorder> {
     self
       .recorder
       .serialize_and_log(RESERVED_TX, table.get_id(), RESERVED_TX, slot, data)
+      .await
   }
 
-  fn alloc_slot(
+  async fn alloc_slot(
     &self,
     pointer: Pointer,
     table: &TableHandleRef,
   ) -> Result<crate::cache::WritableSlot<'_>> {
-    self.block_cache.alloc(pointer, table)
+    self.block_cache.alloc(pointer, table).await
   }
 
-  fn write_blob(&self, data: Vec<u8>) -> Result<BlobAppendGuard<'_>> {
-    self.blob.append(data)
+  async fn write_blob(&self, data: Vec<u8>) -> Result<BlobAppendGuard<'_>> {
+    self.blob.append(data).await
   }
 }
 
-pub fn initialize(
+pub async fn initialize(
   block_cache: &BlockCache,
   tables: &TableMapper,
   recorder: &PageRecorder,
@@ -106,7 +108,9 @@ pub fn initialize(
     recorder,
     blob,
   };
-  BTreeIndex::new(policy).initialize(&tables.meta_table())?;
+  BTreeIndex::new(policy)
+    .initialize(&tables.meta_table())
+    .await?;
   Ok(())
 }
 
@@ -117,7 +121,7 @@ pub struct OpenTablesResult {
     (TableHandleRef, TableMetadata),
   )>,
 }
-pub fn open_tables(
+pub async fn open_tables(
   block_cache: &BlockCache,
   tables: &TableMapper,
   version_controller: &VersionController,
@@ -136,14 +140,14 @@ pub fn open_tables(
 
   let mut iter = index.range(&meta_table, &Bound::Unbounded, &Bound::Unbounded);
 
-  while let Some((_, bytes)) = iter.get_next_pair()? {
+  while let Some((_, bytes)) = iter.get_next_pair().await? {
     let metadata = TableMetadata::from_bytes(&bytes)?;
     match metadata.get_compaction_metadata() {
       Some(c_meta) => in_compaction.push((
-        (tables.create_handle(&metadata)?, metadata),
-        (tables.create_handle(&c_meta)?, c_meta),
+        (tables.create_handle(&metadata).await?, metadata),
+        (tables.create_handle(&c_meta).await?, c_meta),
       )),
-      None => handles.push((tables.create_handle(&metadata)?, metadata)),
+      None => handles.push((tables.create_handle(&metadata).await?, metadata)),
     }
   }
 
@@ -154,6 +158,7 @@ pub fn open_tables(
 }
 
 enum RecoveryJob {
+  Uninit,
   ScanNode(Pointer, u16),
   ScanEntry(Pointer),
   CompleteTable,
@@ -168,29 +173,44 @@ struct TableRecovery {
   status: Arc<RecoveryStatus>,
 }
 impl TableRecovery {
-  const fn new(
+  fn new(
     block_cache: Arc<BlockCache>,
     recorder: Arc<PageRecorder>,
     table: TableHandleRef,
-    status: Arc<RecoveryStatus>,
+    max_used: &HashMap<TableId, Pointer>,
   ) -> Self {
+    let max_used = max_used
+      .get(&table.get_id())
+      .copied()
+      .unwrap_or(HEADER_POINTER);
+
+    let status = RecoveryStatus {
+      visited: Mutex::new(HashSet::from_iter([HEADER_POINTER])),
+      half_split: UnsafeCell::new(Some(SkipMap::new())),
+      child_reachable: SkipSet::new(),
+      max_used: AtomicDiskPointer::new(max_used),
+      remaining: AtomicUsize::new(0),
+    };
     Self {
       block_cache,
       recorder,
       table,
-      status,
+      status: Arc::new(status),
     }
   }
 
-  fn run(&self, job: RecoveryJob) -> Result<Vec<RecoveryJob>> {
-    match job {
-      RecoveryJob::ScanNode(ptr, level) => self.scan_node(ptr, level),
-      RecoveryJob::ScanEntry(ptr) => self.scan_entry(ptr),
+  async fn run(self, job: RecoveryJob) -> Result<(Self, Vec<RecoveryJob>)> {
+    let next = match job {
+      RecoveryJob::Uninit => self.init().await,
+      RecoveryJob::ScanNode(ptr, level) => self.scan_node(ptr, level).await,
+      RecoveryJob::ScanEntry(ptr) => self.scan_entry(ptr).await,
       RecoveryJob::CompleteTable => self.complete_table(),
-      RecoveryJob::RecoverySplit(key, ptr, level) => {
-        self.recovery_split(key, ptr, level).map(|_| Vec::new())
-      }
-    }
+      RecoveryJob::RecoverySplit(key, ptr, level) => self
+        .recovery_split(key, ptr, level)
+        .await
+        .map(|_| Vec::new()),
+    }?;
+    Ok((self, next))
   }
 
   fn complete_job(&self) -> Option<RecoveryJob> {
@@ -199,8 +219,22 @@ impl TableRecovery {
     }
     Some(RecoveryJob::CompleteTable)
   }
+  async fn init(&self) -> Result<Vec<RecoveryJob>> {
+    let (root, height) = {
+      let header = self
+        .block_cache
+        .read(HEADER_POINTER, &self.table)
+        .await?
+        .for_read()
+        .as_page()
+        .deserialize::<TreeHeader>()?;
+      (header.get_root(), header.get_height())
+    };
+    self.status.add_remaining(1);
+    Ok(vec![RecoveryJob::ScanNode(root, height)])
+  }
 
-  fn scan_node(&self, ptr: Pointer, level: u16) -> Result<Vec<RecoveryJob>> {
+  async fn scan_node(&self, ptr: Pointer, level: u16) -> Result<Vec<RecoveryJob>> {
     if !self.status.set_visited(ptr) {
       return Ok(self.complete_job().into_iter().collect());
     };
@@ -210,7 +244,8 @@ impl TableRecovery {
 
     match self
       .block_cache
-      .read(ptr, &self.table)?
+      .read(ptr, &self.table)
+      .await?
       .for_read()
       .as_page()
       .view::<BTreeNodeView>()?
@@ -246,7 +281,7 @@ impl TableRecovery {
     Ok(jobs)
   }
 
-  fn scan_entry(&self, ptr: Pointer) -> Result<Vec<RecoveryJob>> {
+  async fn scan_entry(&self, ptr: Pointer) -> Result<Vec<RecoveryJob>> {
     let mut next = Some(ptr);
     while let Some(ptr) = next.take() {
       if !self.status.set_visited(ptr) {
@@ -255,7 +290,8 @@ impl TableRecovery {
       self.status.set_max_used(ptr);
       next = self
         .block_cache
-        .read(ptr, &self.table)?
+        .read(ptr, &self.table)
+        .await?
         .for_read()
         .as_page()
         .view::<DataEntryView>()?
@@ -294,7 +330,7 @@ impl TableRecovery {
     )
   }
 
-  fn recovery_split(
+  async fn recovery_split(
     &self,
     split_key: Option<StaticKey>,
     split_ptr: Pointer,
@@ -306,57 +342,44 @@ impl TableRecovery {
     });
 
     if let Some(k) = split_key {
-      index.recovery_half_split(k, split_ptr, level, &self.table)?;
+      index
+        .recovery_half_split(k, split_ptr, level, &self.table)
+        .await?;
       return Ok(());
     }
 
-    let slot = self.block_cache.read(split_ptr, &self.table)?.for_read();
+    let slot = self
+      .block_cache
+      .read(split_ptr, &self.table)
+      .await?
+      .for_read();
     let node = slot.as_page().view::<BTreeNodeView>()?.into_leaf()?;
 
     let key = node.top()?.to_vec();
-    index.recovery_half_split(key, split_ptr, level, &self.table)?;
+    index
+      .recovery_half_split(key, split_ptr, level, &self.table)
+      .await?;
     Ok(())
   }
 }
 
-fn spawn_job(
-  pool: &ThreadPool,
-  recovery: &TableRecovery,
-  job: RecoveryJob,
-) -> (TableRecovery, AsyncTask<Result<Vec<RecoveryJob>>>) {
-  let this = recovery.clone();
-  (recovery.clone(), pool.spawn(move || this.run(job)))
-}
-
-pub fn recovery(
+pub async fn recovery(
   block_cache: Arc<BlockCache>,
   recorder: Arc<PageRecorder>,
   tables: &TableMapper,
   max_used: HashMap<TableId, Pointer>,
-  pool: &ThreadPool,
 ) -> Result {
-  let initializing = tables
-    .get_all()
-    .into_iter()
-    .map(|table| {
-      pool.spawn(init_table(
-        block_cache.clone(),
-        recorder.clone(),
-        table,
-        &max_used,
-      ))
-    })
-    .collect::<Vec<_>>();
-
-  let mut pending = ChunkQueue::new();
-  for task in initializing {
-    let (recovery, job) = task.wait().unwrap()?;
-    pending.push(spawn_job(pool, &recovery, job));
+  let opened_tables = tables.get_all();
+  let mut select = Select::with_capacity(opened_tables.len());
+  for table in tables.get_all() {
+    let recovery =
+      TableRecovery::new(block_cache.clone(), recorder.clone(), table, &max_used);
+    select.push(recovery.run(RecoveryJob::Uninit))
   }
 
-  while let Some((recovery, task)) = pending.pop() {
-    for job in task.wait().unwrap()? {
-      pending.push(spawn_job(pool, &recovery, job));
+  while let Some((recovery, jobs)) = select.select().await.transpose()? {
+    for job in jobs {
+      select.push(recovery.clone().run(job));
     }
   }
 
@@ -381,22 +404,22 @@ impl<'a> ReadonlyPolicy for RecoveryPolicy<'a> {
   fn is_active(&self, _: TxId) -> bool {
     unreachable!()
   }
-  fn fetch_slot(
+  async fn fetch_slot(
     &self,
     pointer: Pointer,
     table: &TableHandleRef,
   ) -> Result<crate::cache::CachedSlot<'_>> {
-    self.block_cache.read(pointer, table)
+    self.block_cache.read(pointer, table).await
   }
-  fn read_blob(&self, _: BlobId, _: BlobOffset, _: BlobLen) -> Result<AlignedBuf> {
+  async fn read_blob(&self, _: BlobId, _: BlobOffset, _: BlobLen) -> Result<AlignedBuf> {
     unreachable!()
   }
 }
 impl<'a> WritablePolicy for RecoveryPolicy<'a> {
-  fn write_blob(&self, _: Vec<u8>) -> Result<BlobAppendGuard<'_>> {
+  async fn write_blob(&self, _: Vec<u8>) -> Result<BlobAppendGuard<'_>> {
     unreachable!()
   }
-  fn commit_write<T: crate::objects::Serializable>(
+  async fn commit_write<T: crate::objects::Serializable>(
     &self,
     slot: crate::cache::WritableSlot<'_>,
     data: &T,
@@ -405,13 +428,14 @@ impl<'a> WritablePolicy for RecoveryPolicy<'a> {
     self
       .recorder
       .serialize_and_log(RESERVED_TX, table.get_id(), RESERVED_TX, slot, data)
+      .await
   }
-  fn alloc_slot(
+  async fn alloc_slot(
     &self,
     pointer: Pointer,
     table: &TableHandleRef,
   ) -> Result<crate::cache::WritableSlot<'_>> {
-    self.block_cache.alloc(pointer, table)
+    self.block_cache.alloc(pointer, table).await
   }
 }
 
@@ -468,41 +492,3 @@ impl RecoveryStatus {
   }
 }
 unsafe impl Sync for RecoveryStatus {}
-
-fn init_table(
-  block_cache: Arc<BlockCache>,
-  recorder: Arc<PageRecorder>,
-  table: TableHandleRef,
-  max_used: &HashMap<TableId, Pointer>,
-) -> impl FnOnce() -> Result<(TableRecovery, RecoveryJob)> + Send {
-  let max_used = max_used
-    .get(&table.get_id())
-    .copied()
-    .unwrap_or(HEADER_POINTER);
-  move || {
-    debug!(
-      "table {} start to collect orphaned blocks.",
-      table.get_name()
-    );
-
-    let (root, height) = {
-      let header = block_cache
-        .read(HEADER_POINTER, &table)?
-        .for_read()
-        .as_page()
-        .deserialize::<TreeHeader>()?;
-      (header.get_root(), header.get_height())
-    };
-
-    let status = RecoveryStatus {
-      visited: Mutex::new(HashSet::from_iter([HEADER_POINTER])),
-      half_split: UnsafeCell::new(Some(SkipMap::new())),
-      child_reachable: SkipSet::new(),
-      max_used: AtomicDiskPointer::new(max_used),
-      remaining: AtomicUsize::new(1),
-    };
-
-    let recovery = TableRecovery::new(block_cache, recorder, table, Arc::new(status));
-    Ok((recovery, RecoveryJob::ScanNode(root, height)))
-  }
-}

@@ -83,13 +83,13 @@ impl<'a> MiniTx<'a> {
     Ok(())
   }
 
-  fn commit(&mut self) -> Result {
+  async fn commit(&mut self) -> Result {
     if self.committed.get() {
       return Ok(());
     }
     let mut _guard = None;
     if self.modified.get() {
-      _guard = Some(self.wal.commit_and_flush(self.state.get_id())?);
+      _guard = Some(self.wal.commit_and_flush(self.state.get_id()).await?);
     }
     self.state.deactive();
     self.committed.set(true);
@@ -104,12 +104,12 @@ impl<'a> Drop for MiniTx<'a> {
 unsafe impl<'a> Sync for MiniTx<'a> {}
 
 impl<'a> ReadonlyPolicy for MiniTx<'a> {
-  fn fetch_slot(
+  async fn fetch_slot(
     &self,
     pointer: Pointer,
     table: &TableHandleRef,
   ) -> Result<crate::cache::CachedSlot<'_>> {
-    self.block_cache.read(pointer, table)
+    self.block_cache.read(pointer, table).await
   }
   fn is_aborted(&self, owner: TxId) -> bool {
     self.snapshot.is_aborted(owner)
@@ -123,7 +123,7 @@ impl<'a> ReadonlyPolicy for MiniTx<'a> {
   fn is_active(&self, owner: TxId) -> bool {
     self.snapshot.is_active(&owner)
   }
-  fn read_blob(
+  async fn read_blob(
     &self,
     blob_id: crate::blob::BlobId,
     offset: crate::blob::BlobOffset,
@@ -132,37 +132,41 @@ impl<'a> ReadonlyPolicy for MiniTx<'a> {
     let blob = self
       .blob
       .get(blob_id)
+      .await
       .unwrap_or_else(|| unreachable!("blob id {blob_id} must exists"));
-    blob.read_at(offset, len)
+    blob.read_at(offset, len).await
   }
 }
 impl<'a> WritablePolicy for MiniTx<'a> {
-  fn commit_write<T: Serializable>(
+  async fn commit_write<T: Serializable>(
     &self,
     slot: WritableSlot<'_>,
     data: &T,
     table: &TableHandleRef,
   ) -> Result {
-    self.recorder.serialize_and_log(
-      self.state.get_id(),
-      table.get_id(),
-      self.current_version(),
-      slot,
-      data,
-    )?;
+    self
+      .recorder
+      .serialize_and_log(
+        self.state.get_id(),
+        table.get_id(),
+        self.current_version(),
+        slot,
+        data,
+      )
+      .await?;
     self.modified.set(true);
     Ok(())
   }
 
-  fn alloc_slot(
+  async fn alloc_slot(
     &self,
     pointer: Pointer,
     table: &TableHandleRef,
   ) -> Result<crate::cache::WritableSlot<'_>> {
-    self.block_cache.alloc(pointer, table)
+    self.block_cache.alloc(pointer, table).await
   }
-  fn write_blob(&self, data: Vec<u8>) -> Result<crate::blob::BlobAppendGuard<'_>> {
-    self.blob.append(data)
+  async fn write_blob(&self, data: Vec<u8>) -> Result<crate::blob::BlobAppendGuard<'_>> {
+    self.blob.append(data).await
   }
 }
 impl<'a> CreatablePolicy for MiniTx<'a> {
@@ -176,7 +180,7 @@ impl<'a> CreatablePolicy for MiniTx<'a> {
    * Since the MiniTx is a background transaction,
    * it treats conflicts as deadlocks and immediately terminates the insert operation.
    */
-  fn resolve_conflict(&self, _: TxId) -> ResolvedConflict {
+  async fn resolve_conflict(&self, _: TxId) -> ResolvedConflict {
     ResolvedConflict::DeadLock
   }
 }
@@ -217,14 +221,14 @@ impl ReadonlyPolicy for CompactionReadPolicy {
   fn is_active(&self, _: TxId) -> bool {
     false
   }
-  fn fetch_slot(
+  async fn fetch_slot(
     &self,
     pointer: Pointer,
     table: &TableHandleRef,
   ) -> Result<crate::cache::CachedSlot<'_>> {
-    self.block_cache.read(pointer, table)
+    self.block_cache.read(pointer, table).await
   }
-  fn read_blob(
+  async fn read_blob(
     &self,
     _: crate::blob::BlobId,
     _: crate::blob::BlobOffset,
@@ -256,12 +260,12 @@ impl CompactionWritePolicy {
   }
 }
 impl ReadonlyPolicy for CompactionWritePolicy {
-  fn fetch_slot(
+  async fn fetch_slot(
     &self,
     pointer: Pointer,
     table: &TableHandleRef,
   ) -> Result<crate::cache::CachedSlot<'_>> {
-    self.block_cache.read(pointer, table)
+    self.block_cache.read(pointer, table).await
   }
   fn is_aborted(&self, owner: TxId) -> bool {
     self.version_controller.is_aborted(owner)
@@ -275,7 +279,7 @@ impl ReadonlyPolicy for CompactionWritePolicy {
   fn is_active(&self, _: TxId) -> bool {
     false
   }
-  fn read_blob(
+  async fn read_blob(
     &self,
     blob_id: crate::blob::BlobId,
     offset: crate::blob::BlobOffset,
@@ -284,8 +288,9 @@ impl ReadonlyPolicy for CompactionWritePolicy {
     let blob = self
       .blob
       .get(blob_id)
+      .await
       .unwrap_or_else(|| unreachable!("blob id {blob_id} must exists"));
-    blob.read_at(offset, len)
+    blob.read_at(offset, len).await
   }
 }
 impl WritablePolicy for CompactionWritePolicy {
@@ -297,7 +302,7 @@ impl WritablePolicy for CompactionWritePolicy {
    * still committed through `MiniTx`; the copied pages themselves are written as
    * non-abortable reserved-transaction records.
    */
-  fn commit_write<T: Serializable>(
+  async fn commit_write<T: Serializable>(
     &self,
     slot: WritableSlot<'_>,
     data: &T,
@@ -306,21 +311,22 @@ impl WritablePolicy for CompactionWritePolicy {
     self
       .recorder
       .serialize_and_log(RESERVED_TX, table.get_id(), RESERVED_TX, slot, data)
+      .await
   }
 
-  fn alloc_slot(
+  async fn alloc_slot(
     &self,
     pointer: Pointer,
     table: &TableHandleRef,
   ) -> Result<crate::cache::WritableSlot<'_>> {
-    self.block_cache.alloc(pointer, table)
+    self.block_cache.alloc(pointer, table).await
   }
-  fn write_blob(&self, data: Vec<u8>) -> Result<crate::blob::BlobAppendGuard<'_>> {
-    self.blob.append(data)
+  async fn write_blob(&self, data: Vec<u8>) -> Result<crate::blob::BlobAppendGuard<'_>> {
+    self.blob.append(data).await
   }
 }
 
-fn apply_snapshot_once(
+async fn apply_snapshot_once(
   index: &BTreeIndex<CompactionWritePolicy>,
   snapshotter: &mut Snapshotter<CompactionReadPolicy>,
   new_table: &TableHandleRef,
@@ -330,7 +336,7 @@ fn apply_snapshot_once(
   let mut bulk = Vec::with_capacity(batch_size);
   let mut start = None;
   for _ in 0..batch_size {
-    let Some(snapshot) = snapshotter.next_snapshot()? else {
+    let Some(snapshot) = snapshotter.next_snapshot().await? else {
       break;
     };
     start.get_or_insert_with(|| snapshot.key.clone());
@@ -340,7 +346,7 @@ fn apply_snapshot_once(
     *resume_from = Some(key.to_vec());
   };
   let _guard = new_table.free().protect();
-  index.apply_snapshot_bulk(bulk, new_table)
+  index.apply_snapshot_bulk(bulk, new_table).await
 }
 
 pub struct CompactionCommitted {
@@ -471,7 +477,7 @@ impl CompactionWorker {
    * removal of the old segment until that metadata transition is visible to all
    * active transactions.
    */
-  fn remove_compaction(
+  async fn remove_compaction(
     &self,
     table_metadata: &TableMetadata,
   ) -> Result<Option<(TxId, TxId)>> {
@@ -479,16 +485,22 @@ impl CompactionWorker {
     let index = BTreeIndex::new(&tx);
 
     let table_name = table_metadata.get_name();
-    if !index.contains(table_name.as_bytes(), &self.meta_table)? {
+    if !index
+      .contains(table_name.as_bytes(), &self.meta_table)
+      .await?
+    {
       warn!("table {table_name} already dropped.");
       return Ok(None);
     }
 
-    if let Err(err) = index.insert_if_matched(
-      table_name.as_bytes(),
-      table_metadata.to_vec(),
-      &self.meta_table,
-    ) {
+    if let Err(err) = index
+      .insert_if_matched(
+        table_name.as_bytes(),
+        table_metadata.to_vec(),
+        &self.meta_table,
+      )
+      .await
+    {
       if matches!(err, Error::WriteConflict) {
         warn!("table {table_name} already dropped.");
         return Ok(None);
@@ -496,7 +508,7 @@ impl CompactionWorker {
       return Err(err);
     };
 
-    tx.commit()?;
+    tx.commit().await?;
     Ok(Some((tx.state.get_id(), tx.current_version())))
   }
 
@@ -507,9 +519,11 @@ impl CompactionWorker {
    * the logical table is still present in metadata; if it has been removed, the
    * in-progress compaction can be abandoned.
    */
-  fn check_compaction(&self, table_name: TableNameRef) -> Result<bool> {
+  async fn check_compaction(&self, table_name: TableNameRef<'_>) -> Result<bool> {
     let tx = self.create_tx()?;
-    BTreeIndex::new(&tx).contains(table_name.as_bytes(), &self.meta_table)
+    BTreeIndex::new(&tx)
+      .contains(table_name.as_bytes(), &self.meta_table)
+      .await
   }
 
   /**
@@ -519,14 +533,15 @@ impl CompactionWorker {
    * this update commits, the logical table is represented by the old segment plus
    * the new compaction segment, and transactions can route through that state.
    */
-  fn create_compaction(
+  async fn create_compaction(
     &self,
-    table_name: TableNameRef,
+    table_name: TableNameRef<'_>,
   ) -> Result<Option<(TableHandleRef, TxId, TableMetadata)>> {
     let mut tx = self.create_tx()?;
     let index = BTreeIndex::new(&tx);
 
-    let GetResult::Present(bytes) = index.get(table_name.as_bytes(), &self.meta_table)?
+    let GetResult::Present(bytes) =
+      index.get(table_name.as_bytes(), &self.meta_table).await?
     else {
       return Ok(None);
     };
@@ -542,8 +557,9 @@ impl CompactionWorker {
     let mut metadata = metadata.into_owned();
     metadata.set_compaction(&table_meta);
 
-    if let Err(err) =
-      index.insert_if_matched(table_name.as_bytes(), metadata.to_vec(), &self.meta_table)
+    if let Err(err) = index
+      .insert_if_matched(table_name.as_bytes(), metadata.to_vec(), &self.meta_table)
+      .await
     {
       if matches!(err, Error::WriteConflict) {
         info!("table {table_name} already set compaction state");
@@ -552,14 +568,14 @@ impl CompactionWorker {
       return Err(err);
     };
 
-    let new_table = self.tables.create_handle(&table_meta)?;
-    if let Err(err) = index.initialize(&new_table) {
+    let new_table = self.tables.create_handle(&table_meta).await?;
+    if let Err(err) = index.initialize(&new_table).await {
       let event = DropTableCommitted::new(new_table, tx.current_owner(), 0);
       self.event_bus.publish(event);
       return Err(err);
     };
     self.tables.insert(new_table.clone());
-    if let Err(err) = tx.commit() {
+    if let Err(err) = tx.commit().await {
       self.tables.remove(new_table.get_id());
       let event = DropTableCommitted::new(new_table, tx.current_owner(), 0);
       self.event_bus.publish(event);
@@ -569,8 +585,12 @@ impl CompactionWorker {
     Ok(Some((new_table, tx.current_version(), table_meta)))
   }
 
-  fn finalize_cycle(&self, cycle: &mut CompactionCycle, batch_size: usize) -> Result {
-    if !self.check_compaction(cycle.metadata.get_name())? {
+  async fn finalize_cycle(
+    &self,
+    cycle: &mut CompactionCycle,
+    batch_size: usize,
+  ) -> Result {
+    if !self.check_compaction(cycle.metadata.get_name()).await? {
       return Ok(());
     }
 
@@ -592,13 +612,18 @@ impl CompactionWorker {
         &cycle.new,
         &mut None,
         batch_size,
-      )?;
+      )
+      .await?;
     }
-    self.remove_compaction(&cycle.metadata)?;
+    self.remove_compaction(&cycle.metadata).await?;
     Ok(())
   }
 
-  fn execute(&self, current: &mut CompactionCycle, batch_size: usize) -> Result<bool> {
+  async fn execute(
+    &self,
+    current: &mut CompactionCycle,
+    batch_size: usize,
+  ) -> Result<bool> {
     let (Some(_t_old), Some(_t_new)) = (current.old.try_pin(), current.new.try_pin())
     else {
       return Ok(true);
@@ -618,7 +643,8 @@ impl CompactionWorker {
     };
 
     if snapshotter.is_done() {
-      let Some((owner, version)) = self.remove_compaction(&current.metadata)? else {
+      let Some((owner, version)) = self.remove_compaction(&current.metadata).await?
+      else {
         return Ok(true);
       };
       info!(
@@ -633,7 +659,7 @@ impl CompactionWorker {
       return Ok(true);
     };
 
-    if !self.check_compaction(current.metadata.get_name())? {
+    if !self.check_compaction(current.metadata.get_name()).await? {
       warn!("table {} already dropped.", current.metadata.get_name());
       return Ok(true);
     }
@@ -643,14 +669,16 @@ impl CompactionWorker {
       &current.new,
       &mut current.resume_key,
       batch_size,
-    ) else {
+    )
+    .await
+    else {
       return Ok(false);
     };
     current.snapshotter = None;
     Err(err)
   }
 
-  fn run_tick(
+  async fn run_tick(
     &self,
     incoming: &MpscQueue<CompactTask>,
     in_progress: &MpscQueue<CompactionCycle>,
@@ -674,7 +702,7 @@ impl CompactionWorker {
         CompactTask::New(trigger) => {
           let old = &trigger.old;
           let table_name = old.get_name();
-          match self.create_compaction(table_name) {
+          match self.create_compaction(table_name).await {
             Ok(Some((new_table, wait_until, metadata))) => {
               info!("table {table_name} compacting wait until another tx close.");
               waiting_publish.push_back((old.clone(), new_table, metadata, wait_until));
@@ -702,7 +730,7 @@ impl CompactionWorker {
     let Some(current) = cycle.as_mut() else {
       return Ok(());
     };
-    if self.execute(current, batch_size)? {
+    if self.execute(current, batch_size).await? {
       *cycle = None;
     }
     Ok(())
@@ -762,7 +790,7 @@ impl Compactor {
     this
   }
 
-  pub fn run_offline(
+  pub async fn run_offline(
     block_cache: &Arc<BlockCache>,
     version_controller: &Arc<VersionController>,
     recorder: &Arc<PageRecorder>,
@@ -781,11 +809,12 @@ impl Compactor {
       recorder.clone(),
       blob.clone(),
     ));
-    new_index.initialize(new)?;
+    new_index.initialize(new).await?;
 
     let mut snapshotter = old_index.snapshot_from(old, None);
     while !snapshotter.is_done() {
-      apply_snapshot_once(&new_index, &mut snapshotter, new, &mut None, batch_size)?;
+      apply_snapshot_once(&new_index, &mut snapshotter, new, &mut None, batch_size)
+        .await?;
     }
     Ok(())
   }
@@ -798,7 +827,7 @@ impl Compactor {
    * changes through WAL, so it must not continue once a `WALFailed` event is
    * observed.
    */
-  pub fn close(&self) -> Result {
+  pub async fn close(&self) -> Result {
     if !self.worker.wal.is_available() {
       return Ok(());
     }
@@ -818,22 +847,29 @@ impl Compactor {
 
     while let Some(mut cycle) = cycle.take().or_else(|| unsafe { self.in_progress.pop() })
     {
-      self.worker.finalize_cycle(&mut cycle, self.batch_size)?;
+      self
+        .worker
+        .finalize_cycle(&mut cycle, self.batch_size)
+        .await?;
     }
     Ok(())
   }
 
-  pub unsafe fn run_tick(&self) {
+  pub async unsafe fn run_tick(&self) {
     if self.failed.load(Ordering::Relaxed) {
       return;
     }
-    let Err(err) = self.worker.run_tick(
-      &self.incoming,
-      &self.in_progress,
-      unsafe { &mut *self.cycle.get() },
-      self.batch_size,
-      unsafe { &mut *self.waiting_publish.get() },
-    ) else {
+    let Err(err) = self
+      .worker
+      .run_tick(
+        &self.incoming,
+        &self.in_progress,
+        unsafe { &mut *self.cycle.get() },
+        self.batch_size,
+        unsafe { &mut *self.waiting_publish.get() },
+      )
+      .await
+    else {
       return;
     };
     if !matches!(err, Error::IO(_) | Error::WALFailed(_)) {
