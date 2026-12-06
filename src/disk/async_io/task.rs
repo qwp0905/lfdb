@@ -123,6 +123,8 @@ pub enum BoundIOTask {
   },
   FileLen {
     file: Arc<File>,
+    #[cfg(target_os = "linux")]
+    statx: Box<std::mem::MaybeUninit<libc::statx>>,
     fulfiller: TaskFulfiller<Result<u64>>,
   },
   Open {
@@ -136,6 +138,8 @@ pub enum BoundIOTask {
   },
   Exists {
     path: CString,
+    #[cfg(target_os = "linux")]
+    statx: Box<std::mem::MaybeUninit<libc::statx>>,
     fulfiller: TaskFulfiller<Result<bool>>,
   },
   Rename {

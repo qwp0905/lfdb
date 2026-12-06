@@ -73,6 +73,8 @@ impl IOBackend for DefaultIOBackend {
       IOTask::FileLen { fulfiller } => BoundIOTask::FileLen {
         file: self.file.clone(),
         fulfiller,
+        #[cfg(target_os = "linux")]
+        statx: Box::new_uninit(),
       },
     };
     self.async_io.submit(task);
@@ -119,7 +121,12 @@ impl DiskBackend for DefaultDiskBackend {
       DiskTask::RemoveFile { path, fulfiller } => {
         BoundIOTask::RemoveFile { path, fulfiller }
       }
-      DiskTask::Exists { path, fulfiller } => BoundIOTask::Exists { path, fulfiller },
+      DiskTask::Exists { path, fulfiller } => BoundIOTask::Exists {
+        path,
+        fulfiller,
+        #[cfg(target_os = "linux")]
+        statx: Box::new_uninit(),
+      },
       DiskTask::Rename {
         from,
         to,

@@ -1,9 +1,8 @@
 use std::{
   fs::File,
   io::{Error, ErrorKind, Read, Result, Write},
-  mem::{replace, ManuallyDrop},
+  mem::ManuallyDrop,
   os::fd::{AsRawFd, FromRawFd, RawFd},
-  ptr::null_mut,
   sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -73,8 +72,17 @@ fn cvt(ret: i32) -> Result<usize> {
   Ok(ret as usize)
 }
 
-fn to_entry(task: &BoundIOTask) -> squeue::Entry {
+fn to_entry(task: &mut BoundIOTask) -> squeue::Entry {
   match task {
+    BoundIOTask::Pread {
+      offset, buf, file, ..
+    } => opcode::Read::new(
+      types::Fd(file.as_raw_fd()),
+      buf.as_mut_ptr(),
+      buf.len() as u32,
+    )
+    .offset(*offset)
+    .build(),
     BoundIOTask::Pwrite {
       offset, buf, file, ..
     } => opcode::Write::new(types::Fd(file.as_raw_fd()), buf.as_ptr(), buf.len() as u32)
@@ -108,18 +116,56 @@ fn to_entry(task: &BoundIOTask) -> squeue::Entry {
         .flags(flags.as_raw())
         .build()
     }
+    BoundIOTask::Exists { path, statx, .. } => opcode::Statx::new(
+      types::Fd(libc::AT_FDCWD),
+      path.as_ptr(),
+      statx.as_mut_ptr() as _,
+    )
+    .flags(libc::AT_STATX_SYNC_AS_STAT)
+    .build(),
+    BoundIOTask::FileLen { file, statx, .. } => opcode::Statx::new(
+      types::Fd(file.as_raw_fd()),
+      c"".as_ptr(),
+      statx.as_mut_ptr() as _,
+    )
+    .flags(libc::AT_EMPTY_PATH | libc::AT_STATX_SYNC_AS_STAT)
+    .mask(libc::STATX_SIZE)
+    .build(),
+    BoundIOTask::RemoveFile { path, .. } => {
+      opcode::UnlinkAt::new(types::Fd(libc::AT_FDCWD), path.as_ptr()).build()
+    }
+    BoundIOTask::Rename { from, to, .. } => opcode::RenameAt::new(
+      types::Fd(libc::AT_FDCWD),
+      from.as_ptr(),
+      types::Fd(libc::AT_FDCWD),
+      to.as_ptr(),
+    )
+    .build(),
   }
 }
 
 fn fulfill_task(task: BoundIOTask, result: Result<usize>) {
   match task {
-    BoundIOTask::Pwrite { fulfiller, .. } | BoundIOTask::Pwritev { fulfiller, .. } => {
-      fulfiller.fulfill(result)
-    }
+    BoundIOTask::Pwrite { fulfiller, .. }
+    | BoundIOTask::Pwritev { fulfiller, .. }
+    | BoundIOTask::Pread { fulfiller, .. } => fulfiller.fulfill(result),
     BoundIOTask::Fallocate { fulfiller, .. }
     | BoundIOTask::Fdatasync { fulfiller, .. }
-    | BoundIOTask::Fsync { fulfiller, .. } => fulfiller.fulfill(result.map(drop)),
+    | BoundIOTask::Fsync { fulfiller, .. }
+    | BoundIOTask::RemoveFile { fulfiller, .. }
+    | BoundIOTask::Rename { fulfiller, .. } => fulfiller.fulfill(result.map(drop)),
     BoundIOTask::Open { fulfiller, .. } => fulfiller.fulfill(result),
+    BoundIOTask::FileLen {
+      statx, fulfiller, ..
+    } => fulfiller.fulfill(result.map(|_| unsafe { statx.assume_init().stx_size })),
+    BoundIOTask::Exists { fulfiller, .. } => {
+      let result = match result {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+      };
+      fulfiller.fulfill(result);
+    }
   }
 }
 
@@ -176,7 +222,9 @@ fn drain_retry(
     let Some(user_data) = retry.pop() else {
       break;
     };
-    let task = pendings.get(user_data).unwrap_or_else(|| unreachable!());
+    let task = pendings
+      .get_mut(user_data)
+      .unwrap_or_else(|| unreachable!());
     let mut entry = to_entry(task);
     entry.set_user_data(user_data);
     unsafe { sq.push(&entry).unwrap() };
@@ -200,10 +248,10 @@ fn drain_input(
       break;
     }
     sq.sync();
-    let Context::Task(task) = input.pop().unwrap_or_else(|| unreachable!()) else {
+    let Context::Task(mut task) = input.pop().unwrap_or_else(|| unreachable!()) else {
       unreachable!()
     };
-    let mut entry = to_entry(&task);
+    let mut entry = to_entry(&mut task);
     let user_data = pendings.insert(task);
     entry.set_user_data(user_data);
     unsafe { sq.push(&entry).unwrap() };
