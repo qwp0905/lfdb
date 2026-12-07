@@ -60,18 +60,11 @@ where
 {
   let mut future = pin!(future);
   let mut context = Context::from_waker(waker);
-  let backoff = crossbeam_utils::Backoff::new();
   loop {
     match future.as_mut().poll(&mut context) {
       Poll::Ready(v) => return v,
-      Poll::Pending => {}
+      Poll::Pending => ThreadWaker::park(),
     }
-    if !backoff.is_completed() {
-      backoff.snooze();
-      continue;
-    }
-    backoff.reset();
-    ThreadWaker::park();
   }
 }
 
