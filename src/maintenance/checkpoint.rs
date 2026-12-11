@@ -50,21 +50,21 @@ impl CheckpointCycle {
       start,
     }
   }
-  fn flush_hard(&mut self) -> Result {
-    self.flusher.flush_hard()
+  async fn flush_hard(&mut self) -> Result {
+    self.flusher.flush_hard().await
   }
-  fn finish_flush(&self) -> Result {
-    self.flusher.finish()
+  async fn finish_flush(&self) -> Result {
+    self.flusher.finish().await
   }
-  fn advance_flush(&mut self, count: usize) -> Result {
-    self.flusher.advance(count)
+  async fn advance_flush(&mut self, count: usize) -> Result {
+    self.flusher.advance(count).await
   }
   fn flush_done(&self) -> bool {
     self.flusher.is_done()
   }
-  fn truncate_all(self) -> Result {
+  async fn truncate_all(self) -> Result {
     for segment in self.segments {
-      segment.truncate()?;
+      segment.truncate().await?;
     }
     Ok(())
   }
@@ -140,20 +140,24 @@ impl Checkpoint {
     Self::with_worker(worker, event_bus, config)
   }
 
-  pub fn run_manually(&self) -> Result {
-    self.worker.run_hard()?;
+  pub async fn run_manually(&self) -> Result {
+    self.worker.run_hard().await?;
     Ok(())
   }
 
-  pub unsafe fn run_tick(&self) {
+  pub async unsafe fn run_tick(&self) {
     if self.failed.load(Ordering::Relaxed) {
       return;
     }
-    let Err(err) = self.worker.run_tick(
-      &self.incoming,
-      unsafe { &mut *self.cycle.get() },
-      self.config.flush_factor,
-    ) else {
+    let Err(err) = self
+      .worker
+      .run_tick(
+        &self.incoming,
+        unsafe { &mut *self.cycle.get() },
+        self.config.flush_factor,
+      )
+      .await
+    else {
       return;
     };
     if !matches!(err, Error::IO(_) | Error::WALFailed(_)) {
@@ -170,7 +174,7 @@ impl Checkpoint {
    * `incoming`, they would remain replay candidates, so close runs one final hard
    * checkpoint and retires them as well.
    */
-  pub fn close(&self) -> Result {
+  pub async fn close(&self) -> Result {
     if !self.worker.wal.is_available() {
       return Ok(());
     }
@@ -182,22 +186,25 @@ impl Checkpoint {
         return Ok(());
       };
 
-      cycle.flush_hard()?;
-      self.worker.finalize_checkpoint(cycle.get_write_seq())?;
-      cycle.truncate_all()?;
+      cycle.flush_hard().await?;
+      self
+        .worker
+        .finalize_checkpoint(cycle.get_write_seq())
+        .await?;
+      cycle.truncate_all().await?;
       info!("last checkpoint completed.");
       return Ok(());
     }
 
-    let seq = self.worker.run_hard()?;
+    let seq = self.worker.run_hard().await?;
     while let Some(event) = unsafe { self.incoming.pop() } {
       if seq >= event.last_write_seq {
-        event.segment.truncate()?;
+        event.segment.truncate().await?;
       }
     }
 
     if let Some(cycle) = unsafe { &mut *self.cycle.get() }.take() {
-      cycle.truncate_all()?;
+      cycle.truncate_all().await?;
     }
 
     info!("last checkpoint completed.");
@@ -253,19 +260,22 @@ impl CheckpointWorker {
     }
   }
 
-  fn finalize_checkpoint(&self, write_seq: WriteSeq) -> Result {
+  async fn finalize_checkpoint(&self, write_seq: WriteSeq) -> Result {
     let (current_version, active, aborted) = self.version_controller.snapshot();
     let blobs = self.blob_storage.metadata_snapshot();
     let snapshot = CheckpointSnapshot::new(active, aborted, blobs);
 
     let current = PathBuf::from(uuid_simple()).with_extension(FILE_EXT);
-    snapshot.write_at(&mut self.io_pool.open_append_io(&current)?)?;
+    snapshot
+      .write_at(&mut self.io_pool.open_append_io(&current).await?)
+      .await?;
     debug!("checkpoint snapshot persisted.");
-    self.io_pool.sync_dir()?;
+    self.io_pool.sync_dir().await?;
 
     self
       .wal
-      .checkpoint_and_flush(write_seq, current_version, current.clone())?;
+      .checkpoint_and_flush(write_seq, current_version, current.clone())
+      .await?;
 
     for entry in self.io_pool.read_dir()? {
       let name = PathBuf::from(entry.file_name());
@@ -275,27 +285,32 @@ impl CheckpointWorker {
       if name == current {
         continue;
       }
-      self.io_pool.truncate(&name)?;
+      self.io_pool.truncate(&name).await?;
     }
     Ok(())
   }
 
-  fn run_hard(&self) -> Result<WriteSeq> {
+  async fn run_hard(&self) -> Result<WriteSeq> {
     let write_seq = self.wal.completed_write_seq();
     info!("hard checkpoint trigger id {write_seq}.");
 
-    self.block_cache.create_flusher(write_seq)?.flush_hard()?;
-    self.finalize_checkpoint(write_seq)?;
+    self
+      .block_cache
+      .create_flusher(write_seq)
+      .await?
+      .flush_hard()
+      .await?;
+    self.finalize_checkpoint(write_seq).await?;
     info!("hard checkpoint complete id {write_seq}");
     Ok(write_seq)
   }
 
-  fn create_cycle(
+  async fn create_cycle(
     &self,
     incoming: &MpscQueue<WALSegmentRotated>,
   ) -> Result<CheckpointCycle> {
     let write_seq = self.wal.completed_write_seq();
-    let flusher = self.block_cache.create_flusher(write_seq)?;
+    let flusher = self.block_cache.create_flusher(write_seq).await?;
     let mut non_durable = Vec::new();
     let mut durable = Vec::new();
     while let Some(event) = unsafe { incoming.pop() } {
@@ -316,16 +331,16 @@ impl CheckpointWorker {
     ))
   }
 
-  fn run_tick(
+  async fn run_tick(
     &self,
     incoming: &MpscQueue<WALSegmentRotated>,
     cycle: &mut Option<CheckpointCycle>,
     flush_factor: f64,
   ) -> Result {
-    unsafe { self.wal.expire_segments() };
+    unsafe { self.wal.expire_segments().await };
 
     let Some(current) = cycle else {
-      let new = self.create_cycle(incoming)?;
+      let new = self.create_cycle(incoming).await?;
       if new.is_empty() {
         debug!("no checkpoint required.");
         return Ok(());
@@ -349,7 +364,7 @@ impl CheckpointWorker {
       let batch_size = (flush_factor.powi((current.segments_len() + incoming.len()) as _)
         * BATCH_SIZE) as usize;
       trace!("checkpoint flush {} blocks", batch_size);
-      return current.advance_flush(batch_size);
+      return current.advance_flush(batch_size).await;
     }
 
     info!(
@@ -357,7 +372,7 @@ impl CheckpointWorker {
       current.get_write_seq()
     );
 
-    current.finish_flush()?;
+    current.finish_flush().await?;
     debug!("block cache all flushed.");
 
     if current.segments_len() == 0 {
@@ -367,11 +382,11 @@ impl CheckpointWorker {
       return Ok(());
     }
 
-    self.finalize_checkpoint(current.get_write_seq())?;
+    self.finalize_checkpoint(current.get_write_seq()).await?;
     self.metrics.checkpoint_cycle.record(current.take_start());
     info!("checkpoint complete id {}", current.get_write_seq());
 
-    unsafe { self.wal.reuse_segments(current.take_segments()) };
+    unsafe { self.wal.reuse_segments(current.take_segments()).await };
     *cycle = None;
     Ok(())
   }

@@ -1,21 +1,21 @@
 use std::{
   cell::UnsafeCell,
   convert::identity,
+  future::Future,
   marker::PhantomData,
   mem::{ManuallyDrop, MaybeUninit},
+  pin::Pin,
   ptr::NonNull,
+  task::{Context, Poll, Waker},
 };
 
-use crate::utils::loom::thread::{park, yield_now};
-
-use super::{Oneshot, Selectable, TryWaitError, VPtr as VPtrRaw, WaitDisconnectedError};
+use super::{Oneshot, TryWaitError, VPtr as VPtrRaw};
 
 type VPtr = VPtrRaw<TaskVTable>;
 
 struct TaskVTable {
   fulfill: unsafe fn(NonNull<()>, NonNull<()>),
-  try_wait: unsafe fn(NonNull<()>, NonNull<()>),
-  try_park: unsafe fn(NonNull<()>) -> bool,
+  register: unsafe fn(NonNull<()>, NonNull<()>, NonNull<()>),
   drop_sender: unsafe fn(NonNull<()>),
   drop_receiver: unsafe fn(NonNull<()>),
   drop_in_place: unsafe fn(NonNull<()>),
@@ -32,8 +32,7 @@ where
 {
   const VTABLE: TaskVTable = TaskVTable {
     fulfill: Self::fulfill,
-    try_wait: Self::try_wait,
-    try_park: Self::try_park,
+    register: Self::register,
     drop_sender: Self::drop_sender,
     drop_receiver: Self::drop_receiver,
     drop_in_place: Self::drop_in_place,
@@ -63,14 +62,11 @@ impl<T, R, F> TaskPayload<T, R, F> {
     let this = VPtr::get_ref::<Self>(ptr);
     this.oneshot.drop_sender();
   }
-  unsafe fn try_wait(ptr: NonNull<()>, value: NonNull<()>) {
+  unsafe fn register(ptr: NonNull<()>, value: NonNull<()>, waker: NonNull<()>) {
     let this = VPtr::get_ref::<Self>(ptr);
-    let casted = value.cast::<Result<R, TryWaitError<()>>>();
-    unsafe { casted.write(this.oneshot.try_wait()) };
-  }
-  unsafe fn try_park(ptr: NonNull<()>) -> bool {
-    let this = VPtr::get_ref::<Self>(ptr);
-    unsafe { this.oneshot.try_park() }
+    let casted = value.cast::<Result<R, TryWaitError>>();
+    let waker = unsafe { waker.cast().as_ref() };
+    unsafe { casted.write(this.oneshot.register(waker)) };
   }
   unsafe fn drop_in_place(ptr: NonNull<()>) {
     let this = VPtr::get_ref::<Self>(ptr);
@@ -154,45 +150,14 @@ impl<R> AsyncTask<R> {
     }
   }
 
-  pub fn try_wait(self) -> Result<R, TryWaitError<Self>> {
+  pub unsafe fn register(&self, waker: &Waker) -> Result<R, TryWaitError> {
     let vtable = self.task.vtable();
     let ptr = self.task.erased();
-    let mut result = MaybeUninit::<Result<R, TryWaitError<()>>>::uninit();
+    let mut result = MaybeUninit::<Result<R, TryWaitError>>::uninit();
     let result_ptr = unsafe { NonNull::new_unchecked(result.as_mut_ptr()) };
-    unsafe { (vtable.try_wait)(ptr, result_ptr.cast()) };
-    match unsafe { result.assume_init() } {
-      Ok(v) => Ok(v),
-      Err(TryWaitError::Disconnected) => Err(TryWaitError::Disconnected),
-      Err(TryWaitError::Empty(_)) => Err(TryWaitError::Empty(self)),
-    }
-  }
-
-  pub fn try_park(&self) -> bool {
-    let vtable = self.task.vtable();
-    let ptr = self.task.erased();
-    unsafe { (vtable.try_park)(ptr) }
-  }
-
-  #[cfg(not(loom))]
-  const MAX_YIELD: u8 = 10;
-  // Loom keeps scheduling the other thread while one yields, so a long yield
-  // phase lets the sender always finish before the waiter reaches park.
-  #[cfg(loom)]
-  const MAX_YIELD: u8 = 1;
-  pub fn wait(mut self) -> Result<R, WaitDisconnectedError> {
-    loop {
-      for _ in 0..Self::MAX_YIELD {
-        match self.try_wait() {
-          Ok(v) => return Ok(v),
-          Err(TryWaitError::Disconnected) => return Err(WaitDisconnectedError),
-          Err(TryWaitError::Empty(this)) => self = this,
-        };
-        yield_now();
-      }
-      if self.try_park() {
-        park();
-      }
-    }
+    let waker = NonNull::from_ref(waker);
+    unsafe { (vtable.register)(ptr, result_ptr.cast(), waker.cast()) };
+    unsafe { result.assume_init() }
   }
 
   pub fn into_raw(this: Self) -> *mut () {
@@ -201,15 +166,6 @@ impl<R> AsyncTask<R> {
   }
   pub const unsafe fn from_raw(raw: *mut ()) -> Self {
     Self::new(unsafe { VPtr::from_raw(raw) })
-  }
-}
-impl<R> Selectable for AsyncTask<R> {
-  type Output = R;
-  fn try_wait(self) -> Result<R, TryWaitError<Self>> {
-    AsyncTask::try_wait(self)
-  }
-  fn try_park(&self) -> bool {
-    AsyncTask::try_park(self)
   }
 }
 impl<R> Drop for AsyncTask<R> {
@@ -235,6 +191,18 @@ pub fn create_task_with<
   let task = TaskPayload::new(callback);
   let (p1, p2) = VPtr::new_pair(task, &TaskPayload::<T, R, F>::VTABLE);
   (TaskFulfiller::new(p1), AsyncTask::new(p2))
+}
+impl<T> Unpin for AsyncTask<T> {}
+impl<T> Future for AsyncTask<T> {
+  type Output = T;
+
+  fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    match unsafe { self.register(cx.waker()) } {
+      Ok(result) => Poll::Ready(result),
+      Err(TryWaitError::Empty) => Poll::Pending,
+      Err(TryWaitError::Disconnected) => panic!("sender disconnected."),
+    }
+  }
 }
 
 #[cfg(all(test, not(loom)))]

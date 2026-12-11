@@ -25,7 +25,7 @@ impl PageRecorder {
     Self { wal }
   }
   #[inline]
-  pub fn serialize_and_log<T>(
+  pub async fn serialize_and_log<T>(
     &self,
     tx_id: TxId,
     table_id: TableId,
@@ -37,16 +37,21 @@ impl PageRecorder {
     T: Serializable,
   {
     let ptr = slot.get_pointer();
-    slot.commit_with(|mut page| {
-      let byte_len = page.reborrow().serialize_from(data)?;
-      self.wal.append_insert(
-        tx_id,
-        table_id,
-        ptr,
-        current_version,
-        page.range(0..byte_len),
-      )
-    })?;
+    slot
+      .commit_with(async |mut page| {
+        let byte_len = page.reborrow().serialize_from(data)?;
+        self
+          .wal
+          .append_insert(
+            tx_id,
+            table_id,
+            ptr,
+            current_version,
+            page.range(0..byte_len),
+          )
+          .await
+      })
+      .await?;
     Ok(())
   }
 }

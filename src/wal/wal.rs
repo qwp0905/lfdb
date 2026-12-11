@@ -19,10 +19,9 @@ use crate::{
 };
 
 use super::{
-  replay, AppendTicket, AtomicWriteSeq, BatchedWrite, BookingResult, LogBuffer,
-  LogCompletion, LogRecordUninit, RecordEncoding, ReplayResult, SegmentBuffer,
-  SegmentPreload, SyncCompletion, TxId, WALFormatVersion, WALSegment, WriteSeq,
-  WAL_BLOCK_SIZE,
+  replay, AppendTicket, AtomicWriteSeq, BookingResult, LogBuffer, LogCompletion,
+  LogRecordUninit, RecordEncoding, ReplayResult, SegmentBuffer, SegmentPreload,
+  SyncCompletion, TxId, WALFormatVersion, WALSegment, WriteSeq, WAL_BLOCK_SIZE,
 };
 
 pub struct WALConfig {
@@ -107,7 +106,7 @@ pub struct WriteAheadLog {
   metrics: Arc<MetricsRegistry>,
 }
 impl WriteAheadLog {
-  fn new(
+  async fn new(
     config: WALConfig,
     event_bus: Arc<EventBus>,
     io_pool: Arc<IOPool>,
@@ -127,7 +126,7 @@ impl WriteAheadLog {
     let sync_completion = Arc::new(SyncCompletion::new());
 
     let buffer = SegmentBuffer::new(
-      preloader.load().map_err(Error::IO)?,
+      preloader.load().await.map_err(Error::IO)?,
       buffer_allocator.allocate(),
       last_write_seq,
       max_len,
@@ -149,15 +148,15 @@ impl WriteAheadLog {
       metrics,
     })
   }
-  pub fn init(
+  pub async fn init(
     config: WALConfig,
     event_bus: Arc<EventBus>,
     io_pool: Arc<IOPool>,
     metrics: Arc<MetricsRegistry>,
   ) -> Result<Self> {
-    Self::new(config, event_bus, io_pool, metrics, 0)
+    Self::new(config, event_bus, io_pool, metrics, 0).await
   }
-  pub fn replay(
+  pub async fn replay(
     config: WALConfig,
     event_bus: Arc<EventBus>,
     io_pool: Arc<IOPool>,
@@ -166,7 +165,7 @@ impl WriteAheadLog {
   ) -> Result<(Self, ReplayResult)> {
     info!("start to replay wal segments version: {}", replay_version);
 
-    let replay_result = replay(&io_pool, replay_version)?;
+    let replay_result = replay(&io_pool, replay_version).await?;
 
     info!(
       "wal replay result: last_write_seq {} last_tx_id {} redo {} segments {} last snapshot {:?}",
@@ -182,7 +181,8 @@ impl WriteAheadLog {
       io_pool,
       metrics,
       replay_result.last_write_seq,
-    )?;
+    )
+    .await?;
     Ok((this, replay_result))
   }
 
@@ -207,7 +207,7 @@ impl WriteAheadLog {
     |err| self.failover(err.kind())
   }
 
-  fn append_in_block(
+  async fn append_in_block(
     &self,
     reserved: ReservedAppend,
     record: LogRecordUninit,
@@ -227,26 +227,26 @@ impl WriteAheadLog {
 
     let pending = buffer.flush_block_with(ticket, &segment, &self.allocator);
     drop(buffer);
-    pending.wait()?;
+    pending.await?;
 
-    segment.wait_completion(pointer)?;
-    self.wait_sync(segment)?;
+    segment.wait_completion(pointer).await?;
+    self.wait_sync(segment).await?;
     self
       .durable_write_seq
       .fetch_max(write_seq + 1, Ordering::Relaxed);
     Ok(write_seq)
   }
 
-  fn wait_sync(&self, buffer: AtomicRef<SegmentBuffer>) -> io::Result<()> {
+  async fn wait_sync(&self, buffer: AtomicRef<SegmentBuffer>) -> io::Result<()> {
     let generation = buffer.get_generation();
     let done = buffer.sync();
     drop(buffer);
-    done.wait()?;
-    self.sync_completion.wait_until(generation)?;
+    done.await?;
+    self.sync_completion.wait_until(generation).await?;
     Ok(())
   }
 
-  fn rotate_block(
+  async fn rotate_block(
     &self,
     reserved: ReservedAppend,
     overflow: AppendTicket,
@@ -283,16 +283,16 @@ impl WriteAheadLog {
     let pending = new_buffer.flush_block_with(overflow, &segment, &self.allocator);
     drop(new_buffer);
 
-    pending.wait()?;
-    segment.wait_completion(pointer)?;
-    self.wait_sync(segment)?;
+    pending.await?;
+    segment.wait_completion(pointer).await?;
+    self.wait_sync(segment).await?;
     self
       .durable_write_seq
       .fetch_max(write_seq + 1, Ordering::Relaxed);
     Ok(write_seq)
   }
 
-  fn rotate_segment(&self, reserved: ReservedAppend) -> io::Result<()> {
+  async fn rotate_segment(&self, reserved: ReservedAppend) -> io::Result<()> {
     let ReservedAppend {
       buffer,
       ticket,
@@ -303,7 +303,7 @@ impl WriteAheadLog {
     let pointer = buffer.get_pointer();
     let write_seq = buffer.get_write_seq_offset() + ticket.get_order() as WriteSeq;
 
-    let new = self.preloader.load()?;
+    let new = self.preloader.load().await?;
     let replacement =
       segment.init_next(new, self.allocator.allocate(), write_seq, self.max_len);
     self.buffer.store(replacement);
@@ -312,12 +312,16 @@ impl WriteAheadLog {
     buffer.flush_and_forget(ticket, &segment, &self.allocator);
     drop(buffer);
 
-    segment.wait_completion(pointer + 1)?;
+    segment.wait_completion(pointer + 1).await?;
     segment.set_last_write_seq(write_seq);
     Ok(())
   }
 
-  fn append(&self, record: LogRecordUninit, flush: bool) -> Result<DurabilityGuard<'_>> {
+  async fn append(
+    &self,
+    record: LogRecordUninit,
+    flush: bool,
+  ) -> Result<DurabilityGuard<'_>> {
     let len = record.len();
     let backoff = Backoff::new();
 
@@ -338,7 +342,7 @@ impl WriteAheadLog {
             backoff.snooze();
             continue;
           };
-          segment.wait_rotation();
+          segment.wait_rotation().await;
           continue;
         }
         BookingResult::Available(ticket) => (ticket, None),
@@ -352,22 +356,25 @@ impl WriteAheadLog {
       let Some(overflow) = overflow else {
         let write_seq = self
           .append_in_block(reserved, record, flush)
+          .await
           .map_err(self.handle_failover())?;
         return Ok(DurabilityGuard::new(&self.log_completion, write_seq));
       };
       if reserved.buffer.get_pointer() + 1 < self.max_len {
         let write_seq = self
           .rotate_block(reserved, overflow, record, flush)
+          .await
           .map_err(self.handle_failover())?;
         return Ok(DurabilityGuard::new(&self.log_completion, write_seq));
       }
       self
         .rotate_segment(reserved)
+        .await
         .map_err(self.handle_failover())?;
     }
   }
 
-  fn try_flush(&self, write_seq: WriteSeq) -> io::Result<TryFlushResult> {
+  async fn try_flush(&self, write_seq: WriteSeq) -> io::Result<TryFlushResult> {
     if self.durable_write_seq.load(Ordering::Relaxed) > write_seq {
       return Ok(TryFlushResult::Completed);
     }
@@ -377,7 +384,7 @@ impl WriteAheadLog {
     let segment_offset = segment.get_write_seq_offset();
     if segment_offset > write_seq {
       drop(segment);
-      self.sync_completion.wait_until(generation)?;
+      self.sync_completion.wait_until(generation).await?;
       self
         .durable_write_seq
         .fetch_max(segment_offset, Ordering::Relaxed);
@@ -396,7 +403,7 @@ impl WriteAheadLog {
           return Ok(TryFlushResult::Spin);
         }
         drop(buffer);
-        segment.wait_rotation();
+        segment.wait_rotation().await;
         return Ok(TryFlushResult::Parked);
       };
 
@@ -405,23 +412,30 @@ impl WriteAheadLog {
     }
 
     drop(buffer);
-    pending.map(BatchedWrite::wait).transpose()?;
-    segment.wait_completion(ptr)?;
+    if let Some(pending) = pending {
+      pending.await?;
+    }
+    segment.wait_completion(ptr).await?;
 
-    self.wait_sync(segment)?;
+    self.wait_sync(segment).await?;
     self
       .durable_write_seq
       .fetch_max(frontier, Ordering::Relaxed);
     Ok(TryFlushResult::Completed)
   }
 
-  pub fn flush_until(&self, write_seq: WriteSeq) -> Result {
+  pub async fn flush_until(&self, write_seq: WriteSeq) -> Result {
     let backoff = Backoff::new();
     loop {
       if let Some(kind) = self.state.load() {
         return Err(Error::WALFailed(kind));
       }
-      match self.try_flush(write_seq).map_err(self.handle_failover())? {
+
+      match self
+        .try_flush(write_seq)
+        .await
+        .map_err(self.handle_failover())?
+      {
         TryFlushResult::Spin => backoff.snooze(),
         TryFlushResult::Parked => {}
         TryFlushResult::Completed => return Ok(()),
@@ -433,7 +447,7 @@ impl WriteAheadLog {
     self.log_completion.get_frontier()
   }
 
-  pub fn append_insert(
+  pub async fn append_insert(
     &self,
     tx_id: TxId,
     table_id: TableId,
@@ -449,51 +463,55 @@ impl WriteAheadLog {
       DEFAULT_ENCODING,
       data,
     );
-    self.append(record, false)
+    self.append(record, false).await
   }
-  pub fn append_blob_created(
+  pub async fn append_blob_created(
     &self,
     metadata: BlobMetadata,
   ) -> Result<DurabilityGuard<'_>> {
-    self.append(LogRecordUninit::new_blob_created(metadata), false)
+    self
+      .append(LogRecordUninit::new_blob_created(metadata), false)
+      .await
   }
 
-  pub fn checkpoint_and_flush(
+  pub async fn checkpoint_and_flush(
     &self,
     durable_write_seq: WriteSeq,
     current_version: TxId,
     path: PathBuf,
   ) -> Result<DurabilityGuard<'_>> {
-    self.append(
-      LogRecordUninit::new_checkpoint(durable_write_seq, current_version, path),
-      true,
-    )
+    let record =
+      LogRecordUninit::new_checkpoint(durable_write_seq, current_version, path);
+    self.append(record, true).await
   }
 
-  fn __commit_and_flush(&self, tx_id: TxId) -> Result<DurabilityGuard<'_>> {
-    self.append(LogRecordUninit::new_commit(tx_id), true)
+  async fn __commit_and_flush(&self, tx_id: TxId) -> Result<DurabilityGuard<'_>> {
+    self.append(LogRecordUninit::new_commit(tx_id), true).await
   }
-  pub fn commit_and_flush(&self, tx_id: TxId) -> Result<DurabilityGuard<'_>> {
-    measure!(self.metrics.wal_commit, self.__commit_and_flush(tx_id))
+  pub async fn commit_and_flush(&self, tx_id: TxId) -> Result<DurabilityGuard<'_>> {
+    measure!(
+      self.metrics.wal_commit,
+      self.__commit_and_flush(tx_id).await
+    )
   }
 
   pub fn is_available(&self) -> bool {
     self.state.is_available()
   }
 
-  pub unsafe fn reuse_segments(&self, segments: Vec<WALSegment>) {
-    unsafe { self.preloader.reuse(segments) }
+  pub async unsafe fn reuse_segments(&self, segments: Vec<WALSegment>) {
+    unsafe { self.preloader.reuse(segments) }.await
   }
-  pub unsafe fn expire_segments(&self) {
-    unsafe { self.preloader.expire() };
+  pub async unsafe fn expire_segments(&self) {
+    unsafe { self.preloader.expire() }.await;
   }
 
-  pub fn close(&self) {
-    self.sync_completion.drain();
+  pub async fn close(&self) {
+    self.sync_completion.drain().await;
     if !self.state.is_available() {
       return;
     }
-    self.preloader.close();
+    self.preloader.close().await;
   }
 }
 

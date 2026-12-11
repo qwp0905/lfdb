@@ -5,8 +5,8 @@ use super::{
   MappingTable, WritableSlot,
 };
 use crate::{
-  background::Select,
-  disk::{PendingIO, Pointer},
+  background::{join, Select},
+  disk::Pointer,
   metrics::{measure, MetricsRegistry},
   page::{PageAllocator, PageRef, PAGE_SIZE},
   table::TableHandleRef,
@@ -64,7 +64,7 @@ impl BlockCache {
    * No disk read is performed because the logical block did not previously hold
    * meaningful contents. Callers must write the page contents before reading them.
    */
-  pub fn alloc(
+  pub async fn alloc(
     &self,
     pointer: Pointer,
     handle: &TableHandleRef,
@@ -80,37 +80,38 @@ impl BlockCache {
     };
     let guard = match acquired {
       Acquired::Hit(block_id, token) => {
-        return Ok(CachedSlot::new(block_id, &self.core, token).for_write());
+        return Ok(
+          CachedSlot::new(block_id, &self.core, token)
+            .for_write()
+            .await,
+        );
       }
       Acquired::Evicted(guard) => guard,
     };
-    let pending = self.core.submit_eviction(&guard)?;
+    self.core.submit_eviction(&guard).await?;
     let new = self.core.acquire_page_with(&guard);
-    let slot = self.resolve_eviction(pending, guard, new, pointer, handle.clone())?;
-    Ok(slot.for_write())
+    let slot = self.resolve_eviction(guard, new, pointer, handle.clone());
+    Ok(slot.for_write().await)
   }
 
   fn resolve_eviction<'a>(
     &'a self,
-    pending: Option<PendingIO>,
     guard: EvictionGuard<'a>,
     new: PageRef<PAGE_SIZE>,
     pointer: Pointer,
     table: TableHandleRef,
-  ) -> Result<CachedSlot<'a>> {
-    self
-      .core
-      .resolve_eviction(pending, &guard, new, pointer, table)?;
-    Ok(CachedSlot::new(
-      guard.get_block_id(),
-      &self.core,
-      guard.commit(),
-    ))
+  ) -> CachedSlot<'a> {
+    self.core.resolve_eviction(&guard, new, pointer, table);
+    CachedSlot::new(guard.get_block_id(), &self.core, guard.commit())
   }
 
-  fn __read(&self, pointer: Pointer, handle: &TableHandleRef) -> Result<CachedSlot<'_>> {
+  async fn __read(
+    &self,
+    pointer: Pointer,
+    handle: &TableHandleRef,
+  ) -> Result<CachedSlot<'_>> {
     let table_id = handle.get_id();
-    let guard = match self.core.get_mapping().acquire(table_id, pointer) {
+    let guard = match self.core.get_mapping().acquire(table_id, pointer).await {
       Acquired::Hit(block_id, token) => {
         self.metrics.block_cache_hit.inc();
         return Ok(CachedSlot::new(block_id, &self.core, token));
@@ -118,25 +119,31 @@ impl BlockCache {
       Acquired::Evicted(guard) => guard,
     };
 
-    let pending = self.core.submit_eviction(&guard)?;
-    let mut new = self.core.acquire_page_with(&guard);
-    handle.disk().read(pointer, new.as_page_mut())?;
-    self.resolve_eviction(pending, guard, new, pointer, handle.clone())
+    let eviction = self.core.submit_eviction(&guard);
+    let read = handle
+      .disk()
+      .read(pointer, self.core.acquire_page_with(&guard));
+
+    let (result, new) = join!(eviction, read).await;
+    Ok(self.resolve_eviction(guard, result.and(new)?, pointer, handle.clone()))
   }
 
   #[inline]
-  pub fn read(
+  pub async fn read(
     &self,
     pointer: Pointer,
     handle: &TableHandleRef,
   ) -> Result<CachedSlot<'_>> {
-    measure!(self.metrics.block_cache_read, self.__read(pointer, handle))
+    measure!(
+      self.metrics.block_cache_read,
+      self.__read(pointer, handle).await
+    )
   }
 
-  pub fn create_flusher(&self, boundary: WriteSeq) -> Result<CacheFlusher> {
+  pub async fn create_flusher(&self, boundary: WriteSeq) -> Result<CacheFlusher> {
     let dirty_blocks = self.core.aggregate_dirty_blocks(boundary);
     if !dirty_blocks.is_empty() {
-      self.core.ensure_durability(boundary - 1)?;
+      self.core.ensure_durability(boundary - 1).await?;
     }
     Ok(CacheFlusher::new(
       VecDeque::from(dirty_blocks),
@@ -179,28 +186,26 @@ impl CacheFlusher {
     }
   }
 
-  pub fn advance(&mut self, count: usize) -> Result {
+  pub async fn advance(&mut self, count: usize) -> Result {
     let count = count.min(self.dirty_blocks.len());
     let mut pending = Select::with_capacity(PRE_FLUSH_CONCURRENCY);
-    for &id in self.dirty_blocks.iter().take(count) {
+    for id in self.dirty_blocks.iter().take(count) {
       if pending.len() >= PRE_FLUSH_CONCURRENCY {
-        pending.select().unwrap()?;
+        pending.select().await.unwrap()?;
       }
-      let Some(p) = self.core.submit_flush_block(id, self.boundary) else {
-        continue;
-      };
-      pending.push(p);
+      pending.push(self.core.flush_block(*id, self.boundary));
     }
-    while !pending.is_empty() {
-      pending.select().unwrap()?;
+    while let Some(result) = pending.select().await {
+      result?;
     }
+    drop(pending);
     self.dirty_blocks.drain(..count);
     Ok(())
   }
 
-  pub fn flush_hard(&mut self) -> Result {
-    self.advance(self.remaining())?;
-    self.finish()
+  pub async fn flush_hard(&mut self) -> Result {
+    self.advance(self.remaining()).await?;
+    self.finish().await
   }
 
   pub fn remaining(&self) -> usize {
@@ -211,17 +216,16 @@ impl CacheFlusher {
     self.dirty_blocks.is_empty()
   }
 
-  pub fn finish(&self) -> Result {
+  pub async fn finish(&self) -> Result {
     let mut pending = Select::with_capacity(PRE_FLUSH_CONCURRENCY);
     for task in self.core.flush_tables() {
       if pending.len() >= PRE_FLUSH_CONCURRENCY {
-        pending.select().unwrap()?;
+        pending.select().await.unwrap()?;
       }
       pending.push(task);
     }
-
-    while !pending.is_empty() {
-      pending.select().unwrap()?;
+    while let Some(result) = pending.select().await {
+      result?;
     }
     Ok(())
   }

@@ -4,7 +4,7 @@ use tempfile::{tempdir_in, TempDir};
 
 use super::*;
 use crate::{
-  background::EventBus,
+  background::{block_on, EventBus},
   disk::{DefaultDiskBackend, IOPool},
   error::Error,
   page::PageMut,
@@ -15,19 +15,21 @@ use crate::{
 const ORIGINAL: [u8; 8] = [1; 8];
 const CHANGED: [u8; 8] = [2; 8];
 
-fn append<'a>(
+async fn append<'a>(
   wal: &'a WriteAheadLog,
   table: &TableHandleRef,
   pointer: Pointer,
-  page: PageMut<PAGE_SIZE>,
+  page: PageMut<'_, PAGE_SIZE>,
 ) -> Result<DurabilityGuard<'a>> {
-  wal.append_insert(
-    RESERVED_TX,
-    table.get_id(),
-    pointer,
-    RESERVED_TX,
-    page.range(0..ORIGINAL.len()),
-  )
+  wal
+    .append_insert(
+      RESERVED_TX,
+      table.get_id(),
+      pointer,
+      RESERVED_TX,
+      page.range(0..ORIGINAL.len()),
+    )
+    .await
 }
 
 struct Fixture {
@@ -36,28 +38,35 @@ struct Fixture {
   wal: Arc<WriteAheadLog>,
   table: TableHandleRef,
   pointer: Pointer,
+  closed: bool,
 }
 impl Fixture {
-  fn new() -> Result<Self> {
+  async fn new() -> Result<Self> {
     let dir = tempdir_in(".").map_err(Error::IO)?;
     let metrics = Arc::new(MetricsRegistry::new());
-    let io_pool = Arc::new(IOPool::with_backend(
-      DefaultDiskBackend::new().map_err(Error::IO)?,
-      dir.path(),
-      metrics.clone(),
-    )?);
-    let wal = Arc::new(WriteAheadLog::init(
-      WALConfig {
-        max_file_size: 1 << 20,
-        max_buffer_size: WALConfig::MIN_BUFFER_SIZE,
-        segment_expiration: Duration::from_secs(60),
-        segment_min_count: 1,
-      },
-      Arc::new(EventBus::new()),
-      io_pool.clone(),
-      metrics.clone(),
-    )?);
-    let (mapper, _) = TableMapper::open_new(io_pool)?;
+    let io_pool = Arc::new(
+      IOPool::with_backend(
+        DefaultDiskBackend::new().map_err(Error::IO)?,
+        dir.path(),
+        metrics.clone(),
+      )
+      .await?,
+    );
+    let wal = Arc::new(
+      WriteAheadLog::init(
+        WALConfig {
+          max_file_size: 1 << 20,
+          max_buffer_size: WALConfig::MIN_BUFFER_SIZE,
+          segment_expiration: Duration::from_secs(60),
+          segment_min_count: 1,
+        },
+        Arc::new(EventBus::new()),
+        io_pool.clone(),
+        metrics.clone(),
+      )
+      .await?,
+    );
+    let (mapper, _) = TableMapper::open_new(io_pool).await?;
     let table = mapper.meta_table();
     let config = BlockCacheConfig {
       shard_count: 1,
@@ -66,14 +75,21 @@ impl Fixture {
     };
     let cache = BlockCache::open(config, wal.clone(), metrics);
 
-    let pointer = table.free().alloc();
-    cache.alloc(pointer, &table)?.commit_with(|mut page| {
-      page.reborrow().copy_from(&ORIGINAL, 0);
-      append(&wal, &table, pointer, page)
-    })?;
+    let free = table.free().alloc();
     cache
-      .create_flusher(wal.completed_write_seq())?
-      .flush_hard()?;
+      .alloc(*free, &table)
+      .await?
+      .commit_with(async |mut page| {
+        page.reborrow().copy_from(&ORIGINAL, 0);
+        append(&wal, &table, *free, page).await
+      })
+      .await?;
+    let pointer = free.take();
+    cache
+      .create_flusher(wal.completed_write_seq())
+      .await?
+      .flush_hard()
+      .await?;
 
     Ok(Self {
       _dir: dir,
@@ -81,79 +97,102 @@ impl Fixture {
       wal,
       table,
       pointer,
+      closed: false,
     })
   }
 
-  fn write(&self, data: &[u8], fail: bool) -> Result {
-    let slot = self.cache.read(self.pointer, &self.table)?.for_write();
-    slot.commit_with(|mut page| {
-      page.reborrow().copy_from(data, 0);
-      if fail {
-        return Err(Error::Corrupted("injected failure"));
-      }
-      append(&self.wal, &self.table, self.pointer, page)
-    })
+  async fn write(&self, data: &[u8], fail: bool) -> Result {
+    let slot = self
+      .cache
+      .read(self.pointer, &self.table)
+      .await?
+      .for_write()
+      .await;
+    slot
+      .commit_with(async |mut page| {
+        page.reborrow().copy_from(data, 0);
+        if fail {
+          return Err(Error::Corrupted("injected failure"));
+        }
+        append(&self.wal, &self.table, self.pointer, page).await
+      })
+      .await
   }
 
-  fn content(&self) -> Result<Vec<u8>> {
-    let slot = self.cache.read(self.pointer, &self.table)?.for_read();
+  async fn content(&self) -> Result<Vec<u8>> {
+    let slot = self.cache.read(self.pointer, &self.table).await?.for_read();
     Ok(slot.as_page().range(0..ORIGINAL.len()).to_vec())
   }
 
-  fn flusher(&self) -> Result<CacheFlusher> {
-    self.cache.create_flusher(self.wal.completed_write_seq())
+  async fn flusher(&self) -> Result<CacheFlusher> {
+    self
+      .cache
+      .create_flusher(self.wal.completed_write_seq())
+      .await
   }
 
-  fn dirty_count(&self) -> Result<usize> {
-    Ok(self.flusher()?.remaining())
+  async fn dirty_count(&self) -> Result<usize> {
+    Ok(self.flusher().await?.remaining())
+  }
+
+  async fn close(mut self) {
+    self.wal.close().await;
+    self.closed = true;
   }
 }
 impl Drop for Fixture {
   fn drop(&mut self) {
-    self.wal.close();
+    if self.closed {
+      return;
+    }
+    block_on(self.wal.close());
   }
 }
 
-#[test]
-fn failed_commit_keeps_previous_page() -> Result {
-  let fixture = Fixture::new()?;
+#[tokio::test]
+async fn failed_commit_keeps_previous_page() -> Result {
+  let fixture = Fixture::new().await?;
 
-  assert!(fixture.write(&CHANGED, true).is_err());
-  assert_eq!(fixture.content()?, ORIGINAL);
+  assert!(fixture.write(&CHANGED, true).await.is_err());
+  assert_eq!(fixture.content().await?, ORIGINAL);
+  fixture.close().await;
   Ok(())
 }
 
-#[test]
-fn failed_commit_releases_slot() -> Result {
-  let fixture = Fixture::new()?;
+#[tokio::test]
+async fn failed_commit_releases_slot() -> Result {
+  let fixture = Fixture::new().await?;
 
-  assert!(fixture.write(&CHANGED, true).is_err());
-  fixture.write(&CHANGED, false)?;
-  assert_eq!(fixture.content()?, CHANGED);
+  assert!(fixture.write(&CHANGED, true).await.is_err());
+  fixture.write(&CHANGED, false).await?;
+  assert_eq!(fixture.content().await?, CHANGED);
+  fixture.close().await;
   Ok(())
 }
 
-#[test]
-fn failed_commit_leaves_nothing_to_flush() -> Result {
-  let fixture = Fixture::new()?;
+#[tokio::test]
+async fn failed_commit_leaves_nothing_to_flush() -> Result {
+  let fixture = Fixture::new().await?;
 
-  assert!(fixture.write(&CHANGED, true).is_err());
-  assert_eq!(fixture.dirty_count()?, 0);
+  assert!(fixture.write(&CHANGED, true).await.is_err());
+  assert_eq!(fixture.dirty_count().await?, 0);
 
-  fixture.write(&CHANGED, false)?;
-  assert_eq!(fixture.dirty_count()?, 1);
+  fixture.write(&CHANGED, false).await?;
+  assert_eq!(fixture.dirty_count().await?, 1);
+  fixture.close().await;
   Ok(())
 }
 
-#[test]
-fn rewritten_block_stays_dirty() -> Result {
-  let fixture = Fixture::new()?;
-  fixture.write(&CHANGED, false)?;
+#[tokio::test]
+async fn rewritten_block_stays_dirty() -> Result {
+  let fixture = Fixture::new().await?;
+  fixture.write(&CHANGED, false).await?;
 
-  let mut flusher = fixture.flusher()?;
-  fixture.write(&ORIGINAL, false)?;
-  flusher.flush_hard()?;
+  let mut flusher = fixture.flusher().await?;
+  fixture.write(&ORIGINAL, false).await?;
+  flusher.flush_hard().await?;
 
-  assert_eq!(fixture.dirty_count()?, 1);
+  assert_eq!(fixture.dirty_count().await?, 1);
+  fixture.close().await;
   Ok(())
 }

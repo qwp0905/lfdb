@@ -6,7 +6,7 @@ use super::{BlobLen, BlobMetadata, BlobOffset, BLOB_SIZE, BLOB_THRESHOLD};
 use crate::{
   disk::{IOHandle, PendingIO},
   page::AlignedBuf,
-  utils::{create_static_ref, just_drop},
+  utils::{create_static_mut, create_static_ref, just_drop},
   Error, Result,
 };
 
@@ -65,16 +65,17 @@ impl BlobHandle {
    * Blob IO uses `AlignedBuf` as its value buffer type because reads and writes go
    * through the direct-IO-oriented path.
    */
-  pub fn read_at(&self, offset: BlobOffset, len: BlobLen) -> Result<AlignedBuf> {
+  pub async fn read_at(&self, offset: BlobOffset, len: BlobLen) -> Result<AlignedBuf> {
     let mut buf = AlignedBuf::new(len as usize);
-    self
+    let static_ref = unsafe { create_static_mut::<[u8]>(buf.get_mut_aligned_slice()) };
+    let (result, buf) = self
       .io
-      .read(buf.get_mut_aligned_slice(), offset)
-      .map_err(Error::IO)?;
-    Ok(buf)
+      .read_with(static_ref, offset, move |result| (result, buf))
+      .await;
+    result.map(|_| buf).map_err(Error::IO)
   }
 
-  pub fn write(&self, data: AlignedBuf, offset: BlobOffset) -> Result {
+  pub async fn write(&self, data: AlignedBuf, offset: BlobOffset) -> Result {
     // Blob segments are preallocated fixed-size files, so blob writes use the
     // write-only path. Submit the aligned physical slice required by direct IO.
     //
@@ -83,14 +84,15 @@ impl BlobHandle {
     let static_ref = unsafe { create_static_ref::<[u8]>(data.get_aligned_slice()) };
     self
       .io
-      .write_async_with(static_ref, offset, just_drop(data))
-      .wait_flatten()
+      .write_with(static_ref, offset, just_drop(data))
+      .await
+      .map_err(Error::IO)
   }
   pub fn sync(&self) -> PendingIO {
-    self.io.fdatasync_async()
+    self.io.fdatasync()
   }
-  pub fn truncate(&self) -> Result {
-    self.io.truncate().map_err(Error::IO)
+  pub async fn truncate(&self) -> Result {
+    self.io.truncate().await.map_err(Error::IO)
   }
 }
 

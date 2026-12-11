@@ -1,9 +1,8 @@
 use std::{
   fs::File,
   io::{Error, ErrorKind, Read, Result, Write},
-  mem::{replace, ManuallyDrop},
+  mem::ManuallyDrop,
   os::fd::{AsRawFd, FromRawFd, RawFd},
-  ptr::null_mut,
   sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -17,143 +16,10 @@ use io_uring::{
 
 use crate::{
   background::{ThreadSlot, UnwindSpawner},
-  utils::{warn, ChunkQueue, MpscQueue},
+  utils::{warn, ChunkQueue, MpscQueue, SlotPool},
 };
 
 use super::BoundIOTask;
-
-enum Slot<T> {
-  Occupied(T),
-  Vacant(Option<usize>),
-}
-
-#[repr(align(2))]
-struct Node<T> {
-  slot: Slot<T>,
-  next: *mut Node<T>,
-  prev: *mut Node<T>,
-}
-impl<T> Node<T> {
-  const fn vacant(next: Option<usize>) -> Self {
-    Self {
-      slot: Slot::Vacant(next),
-      next: null_mut(),
-      prev: null_mut(),
-    }
-  }
-
-  const fn occupied(value: T) -> Self {
-    Self {
-      slot: Slot::Occupied(value),
-      next: null_mut(),
-      prev: null_mut(),
-    }
-  }
-}
-
-pub struct PendingTasks<T> {
-  slots: Box<[Node<T>]>,
-  head: Option<usize>,
-  len: usize,
-  overflow: *mut Node<T>,
-}
-impl<T> PendingTasks<T> {
-  fn with_capacity(capacity: usize) -> Self {
-    debug_assert!(capacity > 0);
-    let mut slots = Vec::with_capacity(capacity);
-    let spare = slots.spare_capacity_mut();
-    for (i, slot) in spare.iter_mut().take(capacity - 1).enumerate() {
-      slot.write(Node::vacant(Some(i + 1)));
-    }
-    spare[capacity - 1].write(Node::vacant(None));
-    unsafe { slots.set_len(capacity) };
-    Self {
-      slots: slots.into_boxed_slice(),
-      head: (capacity > 0).then_some(0),
-      len: 0,
-      overflow: null_mut(),
-    }
-  }
-
-  fn insert(&mut self, value: T) -> u64 {
-    if let Some(index) = self.head {
-      let Slot::Vacant(next) =
-        replace(&mut self.slots[index].slot, Slot::Occupied(value))
-      else {
-        unreachable!("head points to an occupied slot");
-      };
-      self.head = next;
-      self.len += 1;
-      return (index << 1 | 1) as _;
-    }
-
-    let node = Box::into_raw(Box::new(Node::occupied(value)));
-    if !self.overflow.is_null() {
-      unsafe { (*self.overflow).prev = node };
-      unsafe { (*node).next = self.overflow };
-    };
-    self.overflow = node;
-    self.len += 1;
-    node as _
-  }
-
-  fn get(&self, index: u64) -> Option<&T> {
-    if index & 1 != 0 {
-      let index = index as usize >> 1;
-      let Slot::Occupied(value) = &self.slots[index].slot else {
-        return None;
-      };
-      return Some(value);
-    };
-    unsafe {
-      let Slot::Occupied(value) = &(*(index as *mut Node<T>)).slot else {
-        unreachable!("heap allocated node must be occupied.")
-      };
-      Some(value)
-    }
-  }
-
-  fn remove(&mut self, index: u64) -> Option<T> {
-    if index & 1 != 0 {
-      let index = index as usize >> 1;
-      let Slot::Occupied(value) =
-        replace(&mut self.slots[index].slot, Slot::Vacant(self.head))
-      else {
-        return None;
-      };
-      self.head = Some(index);
-      self.len -= 1;
-      return Some(value);
-    }
-
-    let node = unsafe { Box::from_raw(index as *mut Node<T>) };
-    let prev = node.prev;
-    let next = node.next;
-    if !prev.is_null() {
-      unsafe { (*prev).next = next };
-    } else {
-      self.overflow = next;
-    };
-
-    if !next.is_null() {
-      unsafe { (*next).prev = prev };
-    };
-
-    self.len -= 1;
-    let Slot::Occupied(value) = node.slot else {
-      unreachable!("heap allocated node must be occupied.");
-    };
-    Some(value)
-  }
-}
-impl<T> Drop for PendingTasks<T> {
-  fn drop(&mut self) {
-    let mut overflow = self.overflow;
-    while !overflow.is_null() {
-      overflow = unsafe { Box::from_raw(overflow) }.next;
-    }
-  }
-}
 
 struct EventFd(File);
 impl EventFd {
@@ -206,8 +72,17 @@ fn cvt(ret: i32) -> Result<usize> {
   Ok(ret as usize)
 }
 
-fn to_entry(task: &BoundIOTask) -> squeue::Entry {
+fn to_entry(task: &mut BoundIOTask) -> squeue::Entry {
   match task {
+    BoundIOTask::Pread {
+      offset, buf, file, ..
+    } => opcode::Read::new(
+      types::Fd(file.as_raw_fd()),
+      buf.as_mut_ptr(),
+      buf.len() as u32,
+    )
+    .offset(*offset)
+    .build(),
     BoundIOTask::Pwrite {
       offset, buf, file, ..
     } => opcode::Write::new(types::Fd(file.as_raw_fd()), buf.as_ptr(), buf.len() as u32)
@@ -241,18 +116,56 @@ fn to_entry(task: &BoundIOTask) -> squeue::Entry {
         .flags(flags.as_raw())
         .build()
     }
+    BoundIOTask::Exists { path, statx, .. } => opcode::Statx::new(
+      types::Fd(libc::AT_FDCWD),
+      path.as_ptr(),
+      statx.as_mut_ptr() as _,
+    )
+    .flags(libc::AT_STATX_SYNC_AS_STAT)
+    .build(),
+    BoundIOTask::FileLen { file, statx, .. } => opcode::Statx::new(
+      types::Fd(file.as_raw_fd()),
+      c"".as_ptr(),
+      statx.as_mut_ptr() as _,
+    )
+    .flags(libc::AT_EMPTY_PATH | libc::AT_STATX_SYNC_AS_STAT)
+    .mask(libc::STATX_SIZE)
+    .build(),
+    BoundIOTask::RemoveFile { path, .. } => {
+      opcode::UnlinkAt::new(types::Fd(libc::AT_FDCWD), path.as_ptr()).build()
+    }
+    BoundIOTask::Rename { from, to, .. } => opcode::RenameAt::new(
+      types::Fd(libc::AT_FDCWD),
+      from.as_ptr(),
+      types::Fd(libc::AT_FDCWD),
+      to.as_ptr(),
+    )
+    .build(),
   }
 }
 
 fn fulfill_task(task: BoundIOTask, result: Result<usize>) {
   match task {
-    BoundIOTask::Pwrite { fulfiller, .. } | BoundIOTask::Pwritev { fulfiller, .. } => {
-      fulfiller.fulfill(result)
-    }
+    BoundIOTask::Pwrite { fulfiller, .. }
+    | BoundIOTask::Pwritev { fulfiller, .. }
+    | BoundIOTask::Pread { fulfiller, .. } => fulfiller.fulfill(result),
     BoundIOTask::Fallocate { fulfiller, .. }
     | BoundIOTask::Fdatasync { fulfiller, .. }
-    | BoundIOTask::Fsync { fulfiller, .. } => fulfiller.fulfill(result.map(drop)),
+    | BoundIOTask::Fsync { fulfiller, .. }
+    | BoundIOTask::RemoveFile { fulfiller, .. }
+    | BoundIOTask::Rename { fulfiller, .. } => fulfiller.fulfill(result.map(drop)),
     BoundIOTask::Open { fulfiller, .. } => fulfiller.fulfill(result),
+    BoundIOTask::FileLen {
+      statx, fulfiller, ..
+    } => fulfiller.fulfill(result.map(|_| unsafe { statx.assume_init().stx_size })),
+    BoundIOTask::Exists { fulfiller, .. } => {
+      let result = match result {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+      };
+      fulfiller.fulfill(result);
+    }
   }
 }
 
@@ -260,7 +173,7 @@ fn drain_completion(
   cq: &mut CompletionQueue,
   retry: &mut ChunkQueue<u64>,
   mut maybe_waker: Option<&EventFd>,
-  pendings: &mut PendingTasks<BoundIOTask>,
+  pendings: &mut SlotPool<BoundIOTask>,
 ) -> (usize, bool) {
   cq.sync();
   let mut count = 0;
@@ -298,7 +211,7 @@ fn drain_retry(
   submitter: &Submitter,
   sq: &mut SubmissionQueue,
   retry: &mut ChunkQueue<u64>,
-  pendings: &mut PendingTasks<BoundIOTask>,
+  pendings: &mut SlotPool<BoundIOTask>,
 ) -> usize {
   let mut count = 0;
   loop {
@@ -309,7 +222,9 @@ fn drain_retry(
     let Some(user_data) = retry.pop() else {
       break;
     };
-    let task = pendings.get(user_data).unwrap_or_else(|| unreachable!());
+    let task = pendings
+      .get_mut(user_data)
+      .unwrap_or_else(|| unreachable!());
     let mut entry = to_entry(task);
     entry.set_user_data(user_data);
     unsafe { sq.push(&entry).unwrap() };
@@ -322,7 +237,7 @@ fn drain_input(
   submitter: &Submitter,
   sq: &mut SubmissionQueue,
   input: &mut InputQueue,
-  pendings: &mut PendingTasks<BoundIOTask>,
+  pendings: &mut SlotPool<BoundIOTask>,
 ) -> (usize, bool) {
   let mut count = 0;
   while let Some(ctx) = input.peek() {
@@ -333,10 +248,10 @@ fn drain_input(
       break;
     }
     sq.sync();
-    let Context::Task(task) = input.pop().unwrap_or_else(|| unreachable!()) else {
+    let Context::Task(mut task) = input.pop().unwrap_or_else(|| unreachable!()) else {
       unreachable!()
     };
-    let mut entry = to_entry(&task);
+    let mut entry = to_entry(&mut task);
     let user_data = pendings.insert(task);
     entry.set_user_data(user_data);
     unsafe { sq.push(&entry).unwrap() };
@@ -350,7 +265,7 @@ fn shutdown_gracefully(
   mut sq: SubmissionQueue,
   mut cq: CompletionQueue,
   mut retry: ChunkQueue<u64>,
-  mut pendings: PendingTasks<BoundIOTask>,
+  mut pendings: SlotPool<BoundIOTask>,
   mut submitted: usize,
 ) {
   sq.sync();
@@ -460,7 +375,7 @@ impl AsyncIO {
       let waker = ManuallyDrop::new(unsafe { EventFd::from_raw_fd(waker_fd) });
       let mut pending = false;
       let mut retry = ChunkQueue::new();
-      let mut pendings = PendingTasks::with_capacity((entries << 1) as _);
+      let mut pendings = SlotPool::with_capacity((entries << 1) as _);
 
       loop {
         let (count, found) =
@@ -551,7 +466,3 @@ impl Drop for AsyncIO {
     self.close();
   }
 }
-
-#[cfg(all(test, not(loom)))]
-#[path = "tests/io_uring.rs"]
-mod tests;

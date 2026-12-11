@@ -1,5 +1,5 @@
 use std::{
-  fs::{Metadata, ReadDir},
+  fs::ReadDir,
   io::{Error as IoError, ErrorKind, Result as IoResult},
   path::Path,
   sync::{
@@ -50,12 +50,14 @@ enum Op {
   Fallocate,
 }
 impl Op {
-  fn of(task: &IOTask) -> Self {
+  fn of(task: &IOTask) -> Option<Self> {
     match task {
-      IOTask::Pwrite { .. } | IOTask::Pwritev { .. } => Self::Write,
-      IOTask::Fsync { .. } => Self::Fsync,
-      IOTask::Fdatasync { .. } => Self::Fdatasync,
-      IOTask::Fallocate { .. } => Self::Fallocate,
+      IOTask::Pread { .. } => Some(Self::Read),
+      IOTask::Pwrite { .. } | IOTask::Pwritev { .. } => Some(Self::Write),
+      IOTask::Fsync { .. } => Some(Self::Fsync),
+      IOTask::Fdatasync { .. } => Some(Self::Fdatasync),
+      IOTask::Fallocate { .. } => Some(Self::Fallocate),
+      IOTask::FileLen { .. } => None,
     }
   }
 }
@@ -63,12 +65,13 @@ impl Op {
 fn fail(task: IOTask, kind: ErrorKind) {
   let err = IoError::from(kind);
   match task {
-    IOTask::Pwrite { fulfiller, .. } | IOTask::Pwritev { fulfiller, .. } => {
-      fulfiller.fulfill(Err(err))
-    }
+    IOTask::Pread { fulfiller, .. }
+    | IOTask::Pwrite { fulfiller, .. }
+    | IOTask::Pwritev { fulfiller, .. } => fulfiller.fulfill(Err(err)),
     IOTask::Fsync { fulfiller }
     | IOTask::Fdatasync { fulfiller }
     | IOTask::Fallocate { fulfiller, .. } => fulfiller.fulfill(Err(err)),
+    IOTask::FileLen { fulfiller } => fulfiller.fulfill(Err(err)),
   }
 }
 
@@ -117,23 +120,13 @@ struct FaultIO {
   controller: FaultController,
 }
 impl IOBackend for FaultIO {
-  fn pread(&self, buf: &mut [u8], offset: u64) -> IoResult<usize> {
-    if self.controller.should_fail(Op::Read) {
-      return Err(IoError::from(ErrorKind::Other));
-    }
-    self.inner.pread(buf, offset)
-  }
-
   fn submit(&self, task: IOTask) {
-    if !self.controller.should_fail(Op::of(&task)) {
+    if !Op::of(&task).is_some_and(|op| self.controller.should_fail(op)) {
       return self.inner.submit(task);
     }
     fail(task, ErrorKind::Other);
   }
 
-  fn metadata(&self) -> IoResult<Metadata> {
-    self.inner.metadata()
-  }
   fn try_flock(&self) -> IoResult<bool> {
     self.inner.try_flock()
   }
@@ -172,18 +165,6 @@ impl DiskBackend for FaultBackend {
 
   fn read_dir(&self, path: &Path) -> IoResult<ReadDir> {
     self.inner.read_dir(path)
-  }
-
-  fn remove_file(&self, path: &Path) -> IoResult<()> {
-    self.inner.remove_file(path)
-  }
-
-  fn exists(&self, path: &Path) -> IoResult<bool> {
-    self.inner.exists(path)
-  }
-
-  fn rename(&self, from: &Path, to: &Path) -> IoResult<()> {
-    self.inner.rename(from, to)
   }
 
   fn ensure_dir(&self, path: &Path) -> IoResult<()> {

@@ -11,25 +11,26 @@ use crate::{
 
 use super::ReadonlyPolicy;
 
-pub fn read_header<Policy: ReadonlyPolicy>(
+pub async fn read_header<Policy: ReadonlyPolicy>(
   policy: &Policy,
   table: &TableHandleRef,
 ) -> Result<TreeHeader> {
   policy
-    .fetch_slot(HEADER_POINTER, table)?
+    .fetch_slot(HEADER_POINTER, table)
+    .await?
     .for_read()
     .as_page()
     .deserialize()
 }
 
-pub fn find_record_in_entry<Policy: ReadonlyPolicy>(
+pub async fn find_record_in_entry<Policy: ReadonlyPolicy>(
   policy: &Policy,
   entry_ptr: Pointer,
   table: &TableHandleRef,
 ) -> Result<Option<(ReadonlySlot, VersionRecordView)>> {
   let mut next = Some(entry_ptr);
   while let Some(ptr) = next.take() {
-    let slot = policy.fetch_slot(ptr, table)?.for_read();
+    let slot = policy.fetch_slot(ptr, table).await?.for_read();
     let entry = slot.as_page().view::<DataEntryView>()?;
 
     if let Some(record) =
@@ -48,14 +49,14 @@ pub enum FindRecordInTree {
   Invisible(Option<Pointer>),
 }
 
-pub fn find_record_in_tree<Policy: ReadonlyPolicy>(
+pub async fn find_record_in_tree<Policy: ReadonlyPolicy>(
   policy: &Policy,
-  key: StaticKeyRef,
+  key: StaticKeyRef<'_>,
   table: &TableHandleRef,
 ) -> Result<FindRecordInTree> {
-  let mut ptr = read_header(policy, table)?.get_root();
+  let mut ptr = read_header(policy, table).await?.get_root();
   loop {
-    let slot = policy.fetch_slot(ptr, table)?.for_read();
+    let slot = policy.fetch_slot(ptr, table).await?.for_read();
     match slot.as_page().view::<BTreeNodeView>()? {
       BTreeNodeView::Internal(node) => ptr = node.find(key)?.unwrap_or_else(|i| i),
       BTreeNodeView::Leaf(node) => match node.find(key)? {

@@ -1,139 +1,117 @@
-use std::{
-  cell::OnceCell, mem::MaybeUninit, ptr::without_provenance_mut, sync::atomic::Ordering,
-};
+use std::{mem::MaybeUninit, sync::atomic::Ordering, task::Waker};
 
-use crate::utils::{
-  loom::{
-    thread::{current, Thread},
-    thread_local, AtomicPtr, Backoff, UnsafeCell,
-  },
-  SBox,
-};
+use crate::utils::loom::{AtomicU8, UnsafeCell};
 
-pub enum TryWaitError<T> {
+pub enum TryWaitError {
   Disconnected,
-  Empty(T),
-}
-impl<T> TryWaitError<T> {
-  pub fn map_empty<F, R>(self, project: F) -> TryWaitError<R>
-  where
-    F: FnOnce(T) -> R,
-  {
-    match self {
-      Self::Disconnected => TryWaitError::Disconnected,
-      Self::Empty(err) => TryWaitError::Empty(project(err)),
-    }
-  }
+  Empty,
 }
 
-#[derive(Debug)]
-pub struct WaitDisconnectedError;
+const STATE_WAITING: u8 = 0;
+const STATE_FULFILLED: u8 = 1;
+const STATE_DISCONNECTED: u8 = 2;
 
-// A waker pointer stored in `state` owns one `SBox` count; whoever swaps it out
-// reclaims that count with `SBox::from_raw`.
-#[repr(align(4))]
-struct ThreadWaker(Thread);
-impl ThreadWaker {
-  fn new() -> Self {
-    Self(current())
-  }
-
-  fn wake(&self) {
-    self.0.unpark();
-  }
-}
-impl Default for ThreadWaker {
-  fn default() -> Self {
-    Self::new()
-  }
-}
-
-#[cfg(not(loom))]
-thread_local! {
-  static CURRENT: OnceCell<SBox<ThreadWaker>> = const { OnceCell::new() };
-}
-// Loom's thread_local does not accept a const initializer.
-#[cfg(loom)]
-thread_local! {
-  static CURRENT: OnceCell<SBox<ThreadWaker>> = OnceCell::new();
-}
-
-// Tagged pointers
-const STATE_WAITING: *mut ThreadWaker = without_provenance_mut(0);
-const STATE_FULFILLED: *mut ThreadWaker = without_provenance_mut(1);
-const STATE_DISCONNECTED: *mut ThreadWaker = without_provenance_mut(2);
-
-struct Atomic<T>(AtomicPtr<T>);
-impl<T> Atomic<T> {
-  fn new(ptr: *mut T) -> Self {
-    Self(AtomicPtr::new(ptr))
-  }
-  fn load(&self) -> *mut T {
-    self.0.load(Ordering::Acquire)
-  }
-  fn cas_weak(
-    &self,
-    current: *mut T,
-    new: *mut T,
-  ) -> std::result::Result<*mut T, *mut T> {
-    self
-      .0
-      .compare_exchange_weak(current, new, Ordering::Release, Ordering::Acquire)
-  }
-
-  fn swap(&self, new: *mut T) -> *mut T {
-    self.0.swap(new, Ordering::AcqRel)
-  }
-}
+const PARKED: u8 = 1;
+const SHIFT: u8 = 1;
 
 pub struct Oneshot<T> {
-  state: Atomic<ThreadWaker>,
+  state: AtomicU8,
   value: UnsafeCell<MaybeUninit<T>>,
+  waker: UnsafeCell<Option<Waker>>,
 }
 impl<T> Oneshot<T> {
   pub fn new() -> Self {
     Self {
+      state: AtomicU8::new(STATE_WAITING << SHIFT),
       value: UnsafeCell::new(MaybeUninit::uninit()),
-      state: Atomic::new(STATE_WAITING),
+      waker: UnsafeCell::new(None),
     }
   }
 
   pub unsafe fn fulfill_and_wake(&self, result: T) {
     self.value.with_mut(|v| unsafe { (*v).write(result) });
-    let backoff = Backoff::new();
-    let mut state = self.state.load();
+    let mut state = self.state.load(Ordering::Acquire);
     loop {
-      if state == STATE_DISCONNECTED {
-        return unsafe { self.drop_value() };
+      match state >> SHIFT {
+        STATE_WAITING => {}
+        STATE_FULFILLED => unreachable!(),
+        STATE_DISCONNECTED => return unsafe { self.drop_value() },
+        _ => unreachable!(),
       }
 
-      if let Err(err) = self.state.cas_weak(state, STATE_FULFILLED) {
-        backoff.spin();
+      if let Err(err) = self.state.compare_exchange_weak(
+        state,
+        STATE_FULFILLED << SHIFT,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+      ) {
         state = err;
         continue;
       }
+      if state & PARKED == 0 {
+        return;
+      }
 
-      return match state {
-        STATE_DISCONNECTED | STATE_FULFILLED => unreachable!(),
-        STATE_WAITING => {}
-        _ => unsafe { SBox::from_raw(state) }.wake(),
-      };
+      self
+        .waker
+        .with(|v| unsafe { (*v).as_ref().map(Waker::wake_by_ref) });
+      return;
     }
   }
 
-  pub unsafe fn try_wait(&self) -> std::result::Result<T, TryWaitError<()>> {
-    let backoff = Backoff::new();
-    let mut state = self.state.load();
+  pub unsafe fn register(&self, waker: &Waker) -> std::result::Result<T, TryWaitError> {
+    let mut state = self.state.load(Ordering::Acquire);
     loop {
-      match state {
+      match state >> SHIFT {
+        STATE_WAITING => {}
+        STATE_FULFILLED => {
+          let Err(err) = self.state.compare_exchange_weak(
+            state,
+            STATE_DISCONNECTED << SHIFT,
+            Ordering::Release,
+            Ordering::Acquire,
+          ) else {
+            return Ok(unsafe { self.read_value() });
+          };
+
+          state = err;
+          continue;
+        }
         STATE_DISCONNECTED => return Err(TryWaitError::Disconnected),
-        STATE_FULFILLED => {}
-        _ => return Err(TryWaitError::Empty(())),
-      }
-      let Err(err) = self.state.cas_weak(state, STATE_DISCONNECTED) else {
-        return Ok(unsafe { self.read_value() });
+        _ => unreachable!(),
       };
-      backoff.spin();
+
+      let erased = state & !PARKED;
+      if state != erased {
+        if self.waker.with(|v| unsafe {
+          (*v)
+            .as_ref()
+            .is_some_and(|prev| Waker::will_wake(prev, waker))
+        }) {
+          return Err(TryWaitError::Empty);
+        };
+
+        if let Err(err) = self.state.compare_exchange_weak(
+          state,
+          erased,
+          Ordering::Release,
+          Ordering::Acquire,
+        ) {
+          state = err;
+          continue;
+        }
+      }
+
+      self.waker.with_mut(|v| unsafe { *v = Some(waker.clone()) });
+      let Err(err) = self.state.compare_exchange_weak(
+        erased,
+        erased | PARKED,
+        Ordering::Release,
+        Ordering::Acquire,
+      ) else {
+        return Err(TryWaitError::Empty);
+      };
+
       state = err;
     }
   }
@@ -145,65 +123,37 @@ impl<T> Oneshot<T> {
     self.value.with_mut(|v| unsafe { (*v).assume_init_drop() });
   }
 
-  pub unsafe fn try_park(&self) -> bool {
-    let backoff = Backoff::new();
-    let mut state = self.state.load();
-    loop {
-      match state {
-        STATE_FULFILLED | STATE_DISCONNECTED => return false,
-        STATE_WAITING => {
-          let waker = CURRENT.with(|v| v.get_or_init(Default::default).clone());
-          let raw = SBox::into_raw(waker);
-          let Err(err) = self.state.cas_weak(state, raw) else {
-            return true;
-          };
-          drop(unsafe { SBox::from_raw(raw) });
-          backoff.spin();
-          state = err;
-        }
-        _ => {
-          let waker = CURRENT.with(|v| v.get_or_init(Default::default).clone());
-          if state == waker.as_ptr() {
-            return true;
-          }
-          let raw = SBox::into_raw(waker);
-          let Err(err) = self.state.cas_weak(state, raw) else {
-            drop(unsafe { SBox::from_raw(state) });
-            return true;
-          };
-          drop(unsafe { SBox::from_raw(raw) });
-          backoff.spin();
-          state = err;
-        }
-      }
-    }
-  }
-
   pub unsafe fn drop_receiver(&self) {
-    match self.state.swap(STATE_DISCONNECTED) {
-      STATE_FULFILLED => unsafe { self.drop_value() },
-      STATE_WAITING | STATE_DISCONNECTED => {}
-      state => {
-        let _ = unsafe { SBox::from_raw(state) };
-      }
+    let state = self
+      .state
+      .swap(STATE_DISCONNECTED << SHIFT, Ordering::AcqRel);
+    if state >> SHIFT == STATE_FULFILLED {
+      unsafe { self.drop_value() };
     }
   }
 
   pub unsafe fn drop_sender(&self) {
-    let backoff = Backoff::new();
-    let mut state = self.state.load();
+    let mut state = self.state.load(Ordering::Acquire);
     loop {
-      if matches!(state, STATE_FULFILLED | STATE_DISCONNECTED) {
-        return;
+      match state >> SHIFT {
+        STATE_FULFILLED | STATE_DISCONNECTED => return,
+        STATE_WAITING => {}
+        _ => unreachable!(),
       }
 
-      if let Err(err) = self.state.cas_weak(state, STATE_DISCONNECTED) {
-        backoff.spin();
+      if let Err(err) = self.state.compare_exchange_weak(
+        state,
+        STATE_DISCONNECTED << SHIFT,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+      ) {
         state = err;
         continue;
       }
-      if state != STATE_WAITING {
-        unsafe { SBox::from_raw(state) }.wake();
+      if state & PARKED != 0 {
+        self
+          .waker
+          .with(|v| unsafe { (*v).as_ref().map(Waker::wake_by_ref) });
       }
       return;
     }

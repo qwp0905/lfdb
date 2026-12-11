@@ -34,14 +34,18 @@ impl<Policy> BTreeIndex<Policy> {
   }
 }
 impl<Policy: ReadonlyPolicy> BTreeIndex<Policy> {
-  pub fn get(&self, key: StaticKeyRef, table: &TableHandleRef) -> Result<GetResult> {
-    let ptr = match find_record_in_tree(&self.0, key, table)? {
+  pub async fn get(
+    &self,
+    key: StaticKeyRef<'_>,
+    table: &TableHandleRef,
+  ) -> Result<GetResult> {
+    let ptr = match find_record_in_tree(&self.0, key, table).await? {
       FindRecordInTree::NotFound => return Ok(GetResult::Absent),
       FindRecordInTree::Found(slot, record) => {
         return Ok(match record.data {
           RecordDataView::Data(range) => GetResult::Present(slot.create_ref(range)),
           RecordDataView::Blob(id, offset, len) => {
-            GetResult::Present(VecRef::copied(self.0.read_blob(id, offset, len)?))
+            GetResult::Present(VecRef::copied(self.0.read_blob(id, offset, len).await?))
           }
           RecordDataView::Tombstone => GetResult::Deleted,
         })
@@ -50,25 +54,25 @@ impl<Policy: ReadonlyPolicy> BTreeIndex<Policy> {
       FindRecordInTree::Invisible(None) => return Ok(GetResult::Absent),
     };
 
-    let Some((slot, record)) = find_record_in_entry(&self.0, ptr, table)? else {
+    let Some((slot, record)) = find_record_in_entry(&self.0, ptr, table).await? else {
       return Ok(GetResult::Absent);
     };
 
     Ok(match record.data {
       RecordDataView::Data(range) => GetResult::Present(slot.create_ref(range)),
       RecordDataView::Blob(id, offset, len) => {
-        GetResult::Present(VecRef::copied(self.0.read_blob(id, offset, len)?))
+        GetResult::Present(VecRef::copied(self.0.read_blob(id, offset, len).await?))
       }
       RecordDataView::Tombstone => GetResult::Deleted,
     })
   }
 
-  pub fn lookup(
+  pub async fn lookup(
     &self,
-    key: StaticKeyRef,
+    key: StaticKeyRef<'_>,
     table: &TableHandleRef,
   ) -> Result<LookupResult> {
-    let ptr = match find_record_in_tree(&self.0, key, table)? {
+    let ptr = match find_record_in_tree(&self.0, key, table).await? {
       FindRecordInTree::NotFound => return Ok(LookupResult::Absent),
       FindRecordInTree::Found(_, record) if record.data.is_tombstone() => {
         return Ok(LookupResult::Deleted)
@@ -78,7 +82,7 @@ impl<Policy: ReadonlyPolicy> BTreeIndex<Policy> {
       FindRecordInTree::Invisible(None) => return Ok(LookupResult::Absent),
     };
 
-    let Some((_, record)) = find_record_in_entry(&self.0, ptr, table)? else {
+    let Some((_, record)) = find_record_in_entry(&self.0, ptr, table).await? else {
       return Ok(LookupResult::Absent);
     };
 
@@ -88,8 +92,15 @@ impl<Policy: ReadonlyPolicy> BTreeIndex<Policy> {
     Ok(LookupResult::Present)
   }
 
-  pub fn contains(&self, key: StaticKeyRef, table: &TableHandleRef) -> Result<bool> {
-    Ok(matches!(self.lookup(key, table)?, LookupResult::Present))
+  pub async fn contains(
+    &self,
+    key: StaticKeyRef<'_>,
+    table: &TableHandleRef,
+  ) -> Result<bool> {
+    Ok(matches!(
+      self.lookup(key, table).await?,
+      LookupResult::Present
+    ))
   }
 
   /**
@@ -98,19 +109,20 @@ impl<Policy: ReadonlyPolicy> BTreeIndex<Policy> {
    * moves again, so the stack only needs enough information to restart propagation
    * from the relevant levels.
    */
-  fn find_leaf_stack(
+  async fn find_leaf_stack(
     &self,
-    key: StaticKeyRef,
+    key: StaticKeyRef<'_>,
     table: &TableHandleRef,
   ) -> Result<(Pointer, Vec<Pointer>)> {
-    let header = read_header(&self.0, table)?;
+    let header = read_header(&self.0, table).await?;
     let mut ptr = header.get_root();
     let height = header.get_height();
     let mut stack = vec![];
 
     while let BTreeNodeView::Internal(node) = self
       .0
-      .fetch_slot(ptr, table)?
+      .fetch_slot(ptr, table)
+      .await?
       .for_read()
       .as_page()
       .view::<BTreeNodeView>()?
@@ -154,13 +166,19 @@ impl<Policy: ReadonlyPolicy + Clone> BTreeIndex<Policy> {
 }
 
 impl<Policy: WritablePolicy + Sync> BTreeIndex<Policy> {
-  pub fn initialize(&self, table: &TableHandleRef) -> Result {
-    let root = self.0.commit_alloc(&BTreeNode::initial_state(), table)?;
-    let slot = self.0.alloc_slot(HEADER_POINTER, table)?;
-    self.0.commit_write(slot, &TreeHeader::new(root), table)
+  pub async fn initialize(&self, table: &TableHandleRef) -> Result {
+    let root = self
+      .0
+      .commit_alloc(&BTreeNode::initial_state(), table)
+      .await?;
+    let slot = self.0.alloc_slot(HEADER_POINTER, table).await?;
+    self
+      .0
+      .commit_write(slot, &TreeHeader::new(root), table)
+      .await
   }
 
-  pub fn recovery_half_split(
+  pub async fn recovery_half_split(
     &self,
     split_key: StaticKey,
     split_pointer: Pointer,
@@ -170,7 +188,8 @@ impl<Policy: WritablePolicy + Sync> BTreeIndex<Policy> {
     let (mut ptr, height) = {
       let header = self
         .0
-        .fetch_slot(HEADER_POINTER, table)?
+        .fetch_slot(HEADER_POINTER, table)
+        .await?
         .for_read()
         .as_page()
         .deserialize::<TreeHeader>()?;
@@ -181,7 +200,7 @@ impl<Policy: WritablePolicy + Sync> BTreeIndex<Policy> {
     let diff = height - level as usize;
     let mut stack = vec![];
     while stack.len() < diff {
-      let slot = self.0.fetch_slot(ptr, table)?.for_read();
+      let slot = self.0.fetch_slot(ptr, table).await?.for_read();
       let node = slot.as_page().view::<BTreeNodeView>()?.into_internal()?;
       match node.find(&split_key)? {
         Ok(i) => stack.push(replace(&mut ptr, i)),
@@ -189,7 +208,7 @@ impl<Policy: WritablePolicy + Sync> BTreeIndex<Policy> {
       }
     }
 
-    propagate_split(&self.0, split_key, split_pointer, stack, table, height)
+    propagate_split(&self.0, split_key, split_pointer, stack, table, height).await
   }
 
   /**
@@ -200,7 +219,7 @@ impl<Policy: WritablePolicy + Sync> BTreeIndex<Policy> {
    * records are extended with `attach_back` semantics instead of conflict-checked
    * transaction update semantics.
    */
-  pub fn apply_snapshot_bulk(
+  pub async fn apply_snapshot_bulk(
     &self,
     bulk: Vec<KVSnapshot>,
     table: &TableHandleRef,
@@ -216,11 +235,11 @@ impl<Policy: WritablePolicy + Sync> BTreeIndex<Policy> {
 
       let start = match stack.pop() {
         Some((_, p)) => p,
-        None => read_header(&self.0, table)?.get_root(),
+        None => read_header(&self.0, table).await?.get_root(),
       };
-      let ptr = fill_stack_from(&self.0, current, table, start, &mut stack)?;
+      let ptr = fill_stack_from(&self.0, current, table, start, &mut stack).await?;
       let s = stack.iter().map(|(_, p)| *p).collect::<Vec<_>>();
-      drain_snapshot_once(&self.0, snapshot, table, ptr, s, &mut bulk)?;
+      drain_snapshot_once(&self.0, snapshot, table, ptr, s, &mut bulk).await?;
     }
     Ok(())
   }
@@ -234,20 +253,20 @@ impl<Policy: CreatablePolicy + Sync> BTreeIndex<Policy> {
    * latch, the method first copies the old leaf record into the data entry, then
    * retries the leaf update and replaces the latest record.
    */
-  fn insert_internal(
+  async fn insert_internal(
     &self,
     key: StaticKey,
     op: WriteOp,
     table: &TableHandleRef,
     create: bool,
   ) -> Result<WriteResult> {
-    let (mut ptr, stack) = self.find_leaf_stack(&key, table)?;
+    let (mut ptr, stack) = self.find_leaf_stack(&key, table).await?;
     let mut pair = KeyPair(key, op, create);
     loop {
-      match append_or_reserve_at_leaf(&self.0, ptr, pair, table, None)? {
+      match append_or_reserve_at_leaf(&self.0, ptr, pair, table, None).await? {
         AppendOrReserve::Move(p, kp) => (ptr, pair) = (p, kp),
         AppendOrReserve::Conflict { owner, resume, .. } => {
-          resolve_conflict(&self.0, owner)?;
+          resolve_conflict(&self.0, owner).await?;
           pair = resume;
         }
         AppendOrReserve::Done {
@@ -258,11 +277,12 @@ impl<Policy: CreatablePolicy + Sync> BTreeIndex<Policy> {
           debug_assert!(copy_old.len() + splitted.len() <= 1);
           if let Some(cmd) = copy_old.pop() {
             return copy_and_update(&self.0, ptr, table, stack, vec![cmd])
+              .await
               .map(|c| WriteResult::new(c > 0));
           }
           if let Some((k, p)) = splitted.pop() {
             let height = stack.len();
-            propagate_split(&self.0, k, p, stack, table, height)?;
+            propagate_split(&self.0, k, p, stack, table, height).await?;
             return Ok(WriteResult::new(true));
           }
           return Ok(WriteResult::new(false));
@@ -271,41 +291,53 @@ impl<Policy: CreatablePolicy + Sync> BTreeIndex<Policy> {
     }
   }
 
-  pub fn insert(
+  pub async fn insert(
     &self,
     key: StaticKey,
     data: Vec<u8>,
     table: &TableHandleRef,
   ) -> Result<WriteResult> {
-    self.insert_internal(key, WriteOp::Insert(data), table, true)
+    self
+      .insert_internal(key, WriteOp::Insert(data), table, true)
+      .await
   }
-  pub fn remove(&self, key: StaticKeyRef, table: &TableHandleRef) -> Result<WriteResult> {
-    self.insert_internal(key.to_vec(), WriteOp::Remove, table, true)
-  }
-  /**
-   * Update an existing key only.
-   *
-   * Returns `not_matched` instead of creating a new key when the key is absent.
-   */
-  pub fn remove_if_matched(
+  pub async fn remove(
     &self,
-    key: StaticKeyRef,
+    key: StaticKeyRef<'_>,
     table: &TableHandleRef,
   ) -> Result<WriteResult> {
-    self.insert_internal(key.to_vec(), WriteOp::Remove, table, false)
+    self
+      .insert_internal(key.to_vec(), WriteOp::Remove, table, true)
+      .await
   }
   /**
    * Update an existing key only.
    *
    * Returns `not_matched` instead of creating a new key when the key is absent.
    */
-  pub fn insert_if_matched(
+  pub async fn remove_if_matched(
     &self,
-    key: StaticKeyRef,
+    key: StaticKeyRef<'_>,
+    table: &TableHandleRef,
+  ) -> Result<WriteResult> {
+    self
+      .insert_internal(key.to_vec(), WriteOp::Remove, table, false)
+      .await
+  }
+  /**
+   * Update an existing key only.
+   *
+   * Returns `not_matched` instead of creating a new key when the key is absent.
+   */
+  pub async fn insert_if_matched(
+    &self,
+    key: StaticKeyRef<'_>,
     data: Vec<u8>,
     table: &TableHandleRef,
   ) -> Result<WriteResult> {
-    self.insert_internal(key.to_vec(), WriteOp::Insert(data), table, false)
+    self
+      .insert_internal(key.to_vec(), WriteOp::Insert(data), table, false)
+      .await
   }
 
   pub fn bulk_executor(

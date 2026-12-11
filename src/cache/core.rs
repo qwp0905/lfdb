@@ -1,12 +1,7 @@
-use std::{
-  collections::HashMap,
-  mem::{replace, ManuallyDrop},
-  sync::Arc,
-};
+use std::{collections::HashMap, future::Future, mem::replace, sync::Arc};
 
 use crate::{
-  background::{Selectable, TryWaitError},
-  disk::{PendingIO, Pointer},
+  disk::Pointer,
   page::{PageAllocator, PageRef, PAGE_SIZE},
   table::TableHandleRef,
   wal::{WriteAheadLog, WriteSeq},
@@ -15,7 +10,6 @@ use crate::{
 
 use super::{
   BlockId, CachedBlock, DirtyTableRef, DirtyTables, EvictionGuard, MappingTable,
-  MappingToken, PendingDirty,
 };
 
 /**
@@ -53,8 +47,8 @@ impl BlockCacheCore {
     self.dirty_tables.mark(table);
   }
 
-  pub fn ensure_durability(&self, write_seq: WriteSeq) -> Result {
-    self.wal.flush_until(write_seq)
+  pub async fn ensure_durability(&self, write_seq: WriteSeq) -> Result {
+    self.wal.flush_until(write_seq).await
   }
 
   pub const fn get_mapping(&self) -> &'_ MappingTable {
@@ -65,65 +59,68 @@ impl BlockCacheCore {
     &self.cached_blocks[block_id]
   }
 
-  pub fn submit_eviction(&self, guard: &EvictionGuard) -> Result<Option<PendingIO>> {
+  pub async fn submit_eviction(&self, guard: &EvictionGuard<'_>) -> Result {
     if !guard.is_evicted() {
-      return Ok(None);
+      return Ok(());
     }
     let block = &self.cached_blocks[guard.get_block_id()];
     let Some(seq) = block.get_dirty() else {
-      return Ok(None);
+      return Ok(());
     };
-    self.wal.flush_until(seq)?;
-    Ok(Some(block.submit_flush()))
+
+    self.wal.flush_until(seq).await?;
+    block.submit_flush().await.map_err(Error::IO)?;
+    self.mark_dirty_table(block.handle());
+    block.clear_dirty();
+    Ok(())
   }
 
   pub fn resolve_eviction(
     &self,
-    pending: Option<PendingIO>,
-    guard: &EvictionGuard,
+    guard: &EvictionGuard<'_>,
     new: PageRef<PAGE_SIZE>,
     pointer: Pointer,
     table: TableHandleRef,
-  ) -> Result {
+  ) {
     let block = &self.cached_blocks[guard.get_block_id()];
-
     if !guard.is_evicted() {
       unsafe { block.init(new, pointer, table) };
-      return Ok(());
+    } else {
+      unsafe { block.replace(new, pointer, table) };
     }
-
-    if let Some(pending) = pending {
-      pending.wait_flatten()?;
-      self.mark_dirty_table(block.handle());
-      block.clear_dirty();
-    }
-
-    unsafe { block.replace(new, pointer, table) };
-    Ok(())
   }
 
-  pub fn submit_flush_block(
-    &self,
-    id: BlockId,
-    boundary: WriteSeq,
-  ) -> Option<PendingFlushBlock<'_>> {
-    let token = self.mapping.try_pin(id)?;
+  pub async fn flush_block(&self, id: BlockId, boundary: WriteSeq) -> Result {
+    let Some(_token) = self.mapping.try_pin(id) else {
+      return Ok(());
+    };
 
     // A block rewritten at or after the boundary is left dirty: its newest record
     // holds the whole page, so replay from the boundary restores it, and the
     // checkpoint record is flushed after that record.
     let block = &self.cached_blocks[id];
-    let snapshot = block.flush_dirty(boundary)?;
-    Some(PendingFlushBlock::new(
-      token,
-      snapshot.submit(),
-      block.handle(),
-      &self.dirty_tables,
-    ))
+    let Some(snapshot) = block.flush_dirty(boundary).await else {
+      return Ok(());
+    };
+
+    snapshot.submit().await?;
+    self.dirty_tables.mark(block.handle());
+    Ok(())
   }
 
-  pub fn flush_tables(&self) -> impl Iterator<Item = PendingFlushTable<'_>> + '_ {
-    self.dirty_tables.get_all().map(PendingFlushTable::new)
+  pub fn flush_tables(
+    &self,
+  ) -> impl Iterator<Item = impl Future<Output = Result> + '_> + '_ {
+    self
+      .dirty_tables
+      .get_all()
+      .map(|table| self.flush_table(table))
+  }
+
+  async fn flush_table(&self, table: DirtyTableRef<'_>) -> Result {
+    table.as_table().disk().fsync().await.map_err(Error::IO)?;
+    table.finish();
+    Ok(())
   }
 
   pub fn aggregate_dirty_blocks(&self, boundary: WriteSeq) -> Vec<BlockId> {
@@ -169,94 +166,5 @@ impl BlockCacheCore {
     } else {
       self.allocator.allocate_new()
     }
-  }
-}
-
-pub struct PendingFlushBlock<'a> {
-  pending: ManuallyDrop<PendingDirty<'a>>,
-  token: ManuallyDrop<MappingToken<'a>>,
-  table: &'a TableHandleRef,
-  dirty: &'a DirtyTables,
-}
-impl<'a> PendingFlushBlock<'a> {
-  const fn new(
-    token: MappingToken<'a>,
-    pending: PendingDirty<'a>,
-    table: &'a TableHandleRef,
-    dirty: &'a DirtyTables,
-  ) -> Self {
-    Self {
-      token: ManuallyDrop::new(token),
-      pending: ManuallyDrop::new(pending),
-      table,
-      dirty,
-    }
-  }
-}
-impl<'a> Drop for PendingFlushBlock<'a> {
-  fn drop(&mut self) {
-    unsafe { ManuallyDrop::drop(&mut self.pending) };
-    unsafe { ManuallyDrop::drop(&mut self.token) };
-  }
-}
-impl<'a> Selectable for PendingFlushBlock<'a> {
-  type Output = Result;
-
-  fn try_wait(self) -> std::result::Result<Self::Output, TryWaitError<Self>> {
-    let mut this = ManuallyDrop::new(self);
-    let token = unsafe { ManuallyDrop::take(&mut this.token) };
-    let pending = unsafe { ManuallyDrop::take(&mut this.pending) };
-    let result = match pending.try_finalize() {
-      Ok(result) => result,
-      Err(err) => {
-        return Err(
-          err.map_empty(|pending| Self::new(token, pending, this.table, this.dirty)),
-        )
-      }
-    };
-    if let Err(err) = result {
-      return Ok(Err(err));
-    }
-    this.dirty.mark(this.table);
-    Ok(Ok(()))
-  }
-
-  fn try_park(&self) -> bool {
-    self.pending.try_park()
-  }
-}
-
-pub struct PendingFlushTable<'a> {
-  pending: PendingIO,
-  table: DirtyTableRef<'a>,
-}
-impl<'a> PendingFlushTable<'a> {
-  fn new(table: DirtyTableRef<'a>) -> Self {
-    let pending = table.as_table().disk().fsync();
-    Self { pending, table }
-  }
-}
-impl<'a> Selectable for PendingFlushTable<'a> {
-  type Output = Result;
-
-  fn try_wait(self) -> std::result::Result<Self::Output, TryWaitError<Self>> {
-    let result = match self.pending.try_wait() {
-      Ok(result) => result,
-      Err(err) => {
-        return Err(err.map_empty(|pending| Self {
-          pending,
-          table: self.table,
-        }))
-      }
-    };
-    if let Err(err) = result {
-      return Ok(Err(Error::IO(err)));
-    }
-    self.table.finish();
-    Ok(Ok(()))
-  }
-
-  fn try_park(&self) -> bool {
-    self.pending.try_park()
   }
 }

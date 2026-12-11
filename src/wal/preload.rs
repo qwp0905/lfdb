@@ -66,7 +66,7 @@ impl SegmentPreload {
     }
   }
 
-  pub fn load(&self) -> Result<WALSegment> {
+  pub async fn load(&self) -> Result<WALSegment> {
     if let Some(segment) = self.ready.pop() {
       return Ok(segment);
     }
@@ -75,7 +75,7 @@ impl SegmentPreload {
     let prev = self.slot.swap(next, Ordering::AcqRel);
     // SAFETY: the swap hands the previous raw `PendingSegment` to this caller alone.
     let pending = unsafe { PendingSegment::from_raw(prev) };
-    let (err, segment) = match pending.resolve() {
+    let (err, segment) = match pending.resolve().await {
       Ok(segment) => return Ok(segment),
       Err(failed) => failed,
     };
@@ -88,13 +88,13 @@ impl SegmentPreload {
   /**
    * must call after the maintenance loop has stopped
    */
-  pub fn close(&self) {
+  pub async fn close(&self) {
     while let Some(segment) = self.ready.pop() {
-      let _ = segment.truncate();
+      let _ = segment.truncate().await;
     }
     // SAFETY: with the maintenance loop stopped, this is the only consumer.
     while let Some(segment) = unsafe { self.failed.pop() } {
-      let _ = segment.truncate();
+      let _ = segment.truncate().await;
     }
 
     let raw = self.slot.swap(null_mut(), Ordering::AcqRel);
@@ -102,12 +102,12 @@ impl SegmentPreload {
       return;
     }
     // SAFETY: a non-null slot holds a raw `PendingSegment`, now owned here.
-    let segment = match unsafe { PendingSegment::from_raw(raw) }.resolve() {
+    let segment = match unsafe { PendingSegment::from_raw(raw) }.resolve().await {
       Ok(segment) => segment,
       Err((_, Some(segment))) => segment,
       Err((_, None)) => return,
     };
-    let _ = segment.truncate();
+    let _ = segment.truncate().await;
   }
 
   /**
@@ -115,11 +115,11 @@ impl SegmentPreload {
    * Must be called from a single thread together with `expire`, since both mutate
    * the expiry log without synchronization.
    */
-  pub unsafe fn reuse(&self, reused: Vec<WALSegment>) {
+  pub async unsafe fn reuse(&self, reused: Vec<WALSegment>) {
     let mut succeeded = Vec::with_capacity(reused.len());
     let mut failed = Vec::new();
     for segment in reused {
-      if segment.reuse().is_ok() {
+      if segment.reuse().await.is_ok() {
         succeeded.push(segment);
       } else {
         failed.push(segment);
@@ -128,10 +128,10 @@ impl SegmentPreload {
     if succeeded.is_empty() {
       return;
     }
-    if let Err(err) = self.io_pool.sync_dir() {
+    if let Err(err) = self.io_pool.sync_dir().await {
       error!("wal segment reuse failed: {err}");
       for segment in succeeded.into_iter().chain(failed) {
-        let _ = segment.truncate();
+        let _ = segment.truncate().await;
       }
       return;
     }
@@ -144,7 +144,7 @@ impl SegmentPreload {
       self.ready.push(segment);
     }
     for segment in failed {
-      let _ = segment.truncate();
+      let _ = segment.truncate().await;
     }
   }
 
@@ -153,11 +153,11 @@ impl SegmentPreload {
    * Must be called from a single thread together with `reuse`, since both mutate
    * the expiry log without synchronization.
    */
-  pub unsafe fn expire(&self) {
+  pub async unsafe fn expire(&self) {
     // SAFETY: `expire` runs on one thread and `close` only after it stops, so this is
     // the only consumer.
     while let Some(segment) = unsafe { self.failed.pop() } {
-      let _ = segment.truncate();
+      let _ = segment.truncate().await;
     }
 
     // SAFETY: the caller confines `reuse` and `expire` to one thread.
@@ -178,7 +178,7 @@ impl SegmentPreload {
       let Some(segment) = self.ready.pop() else {
         return;
       };
-      let _ = segment.truncate();
+      let _ = segment.truncate().await;
     }
   }
 }

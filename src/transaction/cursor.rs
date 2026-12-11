@@ -9,6 +9,7 @@
 use std::ops::{Bound, RangeBounds};
 
 use crate::{
+  background::block_on,
   btree::{
     BTreeIndex, BTreeIter, BTreeRevIter, BulkOp, GetResult, LookupResult, MergeSortable,
     MergeSorted, SortDirection, WriteResult,
@@ -39,7 +40,7 @@ impl<'a> Cursor<'a> {
     metrics: &'a MetricsRegistry,
   ) -> Result<Self> {
     let cursor = Self::new(table, None, context, metrics);
-    cursor.index.initialize(&cursor.table)?;
+    block_on(cursor.index.initialize(&cursor.table))?;
 
     Ok(cursor)
   }
@@ -59,6 +60,17 @@ impl<'a> Cursor<'a> {
     }
   }
 
+  async fn __contains(&self, key: StaticKeyRef<'_>) -> Result<bool> {
+    if let Some(table) = self.compaction.as_ref() {
+      match self.index.lookup(key, table).await? {
+        LookupResult::Absent => {}
+        LookupResult::Deleted => return Ok(false),
+        LookupResult::Present => return Ok(true),
+      }
+    }
+    self.index.contains(key, &self.table).await
+  }
+
   pub fn contains<K: AsRef<[u8]> + ?Sized>(&self, key: &K) -> Result<bool> {
     if !self.context.is_available() {
       return Err(Error::TransactionClosed);
@@ -67,27 +79,19 @@ impl<'a> Cursor<'a> {
     if key.len() > MAX_KEY {
       return Err(Error::KeyExceeded(MAX_KEY, key.len()));
     }
-
-    if let Some(table) = self.compaction.as_ref() {
-      match self.index.lookup(key, table)? {
-        LookupResult::Absent => {}
-        LookupResult::Deleted => return Ok(false),
-        LookupResult::Present => return Ok(true),
-      }
-    }
-    self.index.contains(key, &self.table)
+    block_on(self.__contains(key))
   }
 
-  fn __get(&self, key: StaticKeyRef) -> Result<Option<VecRef>> {
+  async fn __get(&self, key: StaticKeyRef<'_>) -> Result<Option<VecRef>> {
     if let Some(table) = self.compaction.as_ref() {
-      match self.index.get(key, table)? {
+      match self.index.get(key, table).await? {
         GetResult::Absent => {}
         GetResult::Deleted => return Ok(None),
         GetResult::Present(bytes) => return Ok(Some(bytes)),
       }
     }
 
-    Ok(match self.index.get(key, &self.table)? {
+    Ok(match self.index.get(key, &self.table).await? {
       GetResult::Present(bytes) => Some(bytes),
       _ => None,
     })
@@ -101,12 +105,12 @@ impl<'a> Cursor<'a> {
       return Err(Error::KeyExceeded(MAX_KEY, key.len()));
     }
 
-    measure!(self.metrics.operation_get, self.__get(key))
+    measure!(self.metrics.operation_get, block_on(self.__get(key)))
   }
 
-  fn __insert(&self, key: Vec<u8>, value: Vec<u8>) -> Result<WriteResult> {
+  async fn __insert(&self, key: Vec<u8>, value: Vec<u8>) -> Result<WriteResult> {
     let table = self.compaction.as_ref().unwrap_or(&self.table);
-    self.index.insert(key, value, table)
+    self.index.insert(key, value, table).await
   }
   pub fn insert(&self, key: Vec<u8>, value: Vec<u8>) -> Result {
     if !self.context.is_available() {
@@ -120,7 +124,10 @@ impl<'a> Cursor<'a> {
       return Err(Error::ValueExceeded(MAX_VALUE, value.len()));
     }
 
-    let result = measure!(self.metrics.operation_insert, self.__insert(key, value))?;
+    let result = measure!(
+      self.metrics.operation_insert,
+      block_on(self.__insert(key, value))
+    )?;
     if result.splitted {
       self.metrics.btree_split.inc();
     }
@@ -134,11 +141,11 @@ impl<'a> Cursor<'a> {
    * reached it yet. Since reads merge both segments with the new segment first,
    * the tombstone must exist in the new segment to shadow the old value.
    */
-  fn __remove(&self, key: StaticKeyRef) -> Result<WriteResult> {
+  async fn __remove(&self, key: StaticKeyRef<'_>) -> Result<WriteResult> {
     if let Some(table) = self.compaction.as_ref() {
-      return self.index.remove(key, table);
+      return self.index.remove(key, table).await;
     }
-    self.index.remove_if_matched(key, &self.table)
+    self.index.remove_if_matched(key, &self.table).await
   }
   pub fn remove<K: AsRef<[u8]> + ?Sized>(&self, key: &K) -> Result {
     if !self.context.is_available() {
@@ -149,17 +156,14 @@ impl<'a> Cursor<'a> {
       return Err(Error::KeyExceeded(MAX_KEY, key.len()));
     }
 
-    let result = measure!(self.metrics.operation_remove, self.__remove(key))?;
+    let result = measure!(self.metrics.operation_remove, block_on(self.__remove(key)))?;
     if result.splitted {
       self.metrics.btree_split.inc();
     }
     Ok(())
   }
 
-  pub fn range<'b, K>(
-    &'a self,
-    range: impl RangeBounds<&'b K>,
-  ) -> Result<CursorIter<'a, BTreeIter<&'a &'a TxContext<'a>>>>
+  pub fn range<'b, K>(&'a self, range: impl RangeBounds<&'b K>) -> Result<CursorIter<'a>>
   where
     K: AsRef<[u8]> + ?Sized + 'b,
   {
@@ -181,7 +185,7 @@ impl<'a> Cursor<'a> {
   pub fn range_rev<'b, K>(
     &'a self,
     range: impl RangeBounds<&'b K>,
-  ) -> Result<CursorIter<'a, BTreeRevIter<&'a &'a TxContext<'a>>>>
+  ) -> Result<CursorIter<'a>>
   where
     K: AsRef<[u8]> + ?Sized + 'b,
   {
@@ -210,11 +214,11 @@ impl<'a> Cursor<'a> {
   }
 }
 
-pub struct CursorIter<'a, Iter> {
+pub struct CursorIter<'a> {
   context: &'a TxContext<'a>,
-  iter: MergeSorted<Iter>,
+  iter: Direction<'a>,
 }
-impl<'a> CursorIter<'a, BTreeIter<&'a &'a TxContext<'a>>> {
+impl<'a> CursorIter<'a> {
   pub(crate) fn new(
     context: &'a TxContext,
     table: &'a TableHandleRef,
@@ -233,10 +237,12 @@ impl<'a> CursorIter<'a, BTreeIter<&'a &'a TxContext<'a>>> {
       None => MergeSorted::single(default, SortDirection::Ascending),
     };
 
-    Self { context, iter }
+    Self {
+      context,
+      iter: Direction::Forward(iter),
+    }
   }
-}
-impl<'a> CursorIter<'a, BTreeRevIter<&'a &'a TxContext<'a>>> {
+
   pub(crate) fn new_rev(
     context: &'a TxContext,
     table: &'a TableHandleRef,
@@ -255,17 +261,28 @@ impl<'a> CursorIter<'a, BTreeRevIter<&'a &'a TxContext<'a>>> {
       None => MergeSorted::single(default, SortDirection::Descending),
     };
 
-    Self { context, iter }
+    Self {
+      context,
+      iter: Direction::Backward(iter),
+    }
   }
 }
-impl<'a, Iter: MergeSortable> CursorIter<'a, Iter> {
+impl<'a> CursorIter<'a> {
   pub fn try_next(&mut self) -> Result<Option<(VecRef, VecRef)>> {
     if !self.context.is_available() {
       return Err(Error::TransactionClosed);
     }
 
-    self.iter.get_next_pair()
+    match &mut self.iter {
+      Direction::Forward(iter) => block_on(iter.get_next_pair()),
+      Direction::Backward(iter) => block_on(iter.get_next_pair()),
+    }
   }
+}
+
+enum Direction<'a> {
+  Forward(MergeSorted<BTreeIter<&'a &'a TxContext<'a>>>),
+  Backward(MergeSorted<BTreeRevIter<&'a &'a TxContext<'a>>>),
 }
 
 pub struct Bulk<'a> {
@@ -300,14 +317,17 @@ impl<'a> Bulk<'a> {
     self.inner.append_remove(key, self.in_compaction);
     self
   }
-
-  pub fn execute(self) -> Result {
+  async fn __execute(self) -> Result {
     let mut executor = self.index.bulk_executor(self.inner, self.table);
-    while let Some(result) = executor.drain_once()? {
+    while let Some(result) = executor.drain_once().await? {
       for _ in 0..result.splitted {
         self.metrics.btree_split.inc();
       }
     }
     Ok(())
+  }
+
+  pub fn execute(self) -> Result {
+    block_on(self.__execute())
   }
 }

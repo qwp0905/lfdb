@@ -79,19 +79,24 @@ impl GarbageCollector {
     self.closed.fetch_or(true, Ordering::Relaxed);
   }
 
-  pub unsafe fn run_tick(&self) {
+  pub async unsafe fn run_tick(&self) {
     if self.closed.load(Ordering::Relaxed) {
       return;
     }
-    let Err(err) = self.worker.run_tick(
-      unsafe { &mut *self.cycle.get() },
-      self.batch_size,
-      self.compact_threshold,
-      self.compact_min_size,
-    ) else {
+    let Err(err) = self
+      .worker
+      .run_tick(
+        unsafe { &mut *self.cycle.get() },
+        self.batch_size,
+        self.compact_threshold,
+        self.compact_min_size,
+      )
+      .await
+    else {
       return self
         .worker
-        .release_tables(&self.release_queue, unsafe { &mut *self.steps.get() });
+        .release_tables(&self.release_queue, unsafe { &mut *self.steps.get() })
+        .await;
     };
     if !matches!(err, Error::IO(_) | Error::WALFailed(_)) {
       panic!("{err}");
@@ -167,7 +172,7 @@ impl GcWorker {
       event_bus,
     }
   }
-  fn serialize_and_log<T: Serializable>(
+  async fn serialize_and_log<T: Serializable>(
     &self,
     slot: WritableSlot<'_>,
     data: &T,
@@ -176,6 +181,7 @@ impl GcWorker {
     self
       .recorder
       .serialize_and_log(RESERVED_TX, table_id, RESERVED_TX, slot, data)
+      .await
   }
 
   /**
@@ -183,7 +189,7 @@ impl GcWorker {
    * not need mutation, so the read-only pass avoids taking the batch/write path
    * unless trimming is actually required.
    */
-  fn check_entry(
+  async fn check_entry(
     &self,
     ptr: Pointer,
     table: &TableHandleRef,
@@ -192,7 +198,7 @@ impl GcWorker {
   ) -> Result<(bool, Option<Pointer>)> {
     let mut found = false;
     let mut need_trim = false;
-    let slot = self.block_cache.read(ptr, table)?.for_read();
+    let slot = self.block_cache.read(ptr, table).await?.for_read();
     let entry = slot.as_page().view::<DataEntryView>()?;
 
     let mut iter = entry.get_versions();
@@ -221,13 +227,18 @@ impl GcWorker {
    * this point. GC may remove older history, but it must keep at least one record
    * below that threshold so future reads still have a stable version boundary.
    */
-  fn trim_entry(&self, pointer: Pointer, table: &TableHandleRef) -> Result<TrimEntry> {
+  async fn trim_entry(
+    &self,
+    pointer: Pointer,
+    table: &TableHandleRef,
+  ) -> Result<TrimEntry> {
     let table_id = table.get_id();
     let mut blob_refs = Vec::new();
     let min_version = self.version_controller.min_version();
 
-    let (need_trim, tail) =
-      self.check_entry(pointer, table, &mut blob_refs, min_version)?;
+    let (need_trim, tail) = self
+      .check_entry(pointer, table, &mut blob_refs, min_version)
+      .await?;
     if !need_trim {
       return Ok(TrimEntry {
         min_version,
@@ -238,7 +249,12 @@ impl GcWorker {
     };
 
     let mut max_found = None;
-    let slot = self.block_cache.read(pointer, table)?.for_write();
+    let slot = self
+      .block_cache
+      .read(pointer, table)
+      .await?
+      .for_write()
+      .await;
     let mut entry: DataEntry = slot.as_page().deserialize()?;
     let mut new_versions = VecDeque::new();
     let tail = entry.get_next();
@@ -265,7 +281,7 @@ impl GcWorker {
 
     entry.set_versions(new_versions);
     entry.clear_next();
-    self.serialize_and_log(slot, &entry, table_id)?;
+    self.serialize_and_log(slot, &entry, table_id).await?;
     Ok(TrimEntry {
       min_version: max_found,
       blob_refs,
@@ -274,14 +290,15 @@ impl GcWorker {
     })
   }
 
-  fn release_entry(
+  async fn release_entry(
     &self,
     pointer: Pointer,
     table: &TableHandleRef,
   ) -> Result<Option<Pointer>> {
     let next = self
       .block_cache
-      .read(pointer, table)?
+      .read(pointer, table)
+      .await?
       .for_read()
       .as_page()
       .view::<DataEntryView>()?
@@ -300,22 +317,23 @@ impl GcWorker {
     }
     cycle
   }
-  fn finalize_cycle(&self, cycle: &mut GcCycle) -> Result {
+  async fn finalize_cycle(&self, cycle: &mut GcCycle) -> Result {
     self.version_controller.remove_aborted(cycle.min_version);
     for &id in cycle
       .exists_blobs
       .iter()
       .filter(|id| !cycle.blob_refs.contains(id))
     {
-      self.blob.truncate(id)?;
+      self.blob.truncate(id).await?;
     }
     Ok(())
   }
 
-  fn get_predecessor(&self, table: &TableHandleRef) -> Result<Pointer> {
+  async fn get_predecessor(&self, table: &TableHandleRef) -> Result<Pointer> {
     let mut ptr = self
       .block_cache
-      .read(HEADER_POINTER, table)?
+      .read(HEADER_POINTER, table)
+      .await?
       .for_read()
       .as_page()
       .deserialize::<TreeHeader>()?
@@ -323,7 +341,8 @@ impl GcWorker {
 
     while let BTreeNodeView::Internal(node) = self
       .block_cache
-      .read(ptr, table)?
+      .read(ptr, table)
+      .await?
       .for_read()
       .as_page()
       .view()?
@@ -333,7 +352,7 @@ impl GcWorker {
     Ok(ptr)
   }
 
-  fn release_leaf(
+  async fn release_leaf(
     &self,
     table: &TableHandleRef,
     mut candidates: HashSet<StaticKey>,
@@ -351,7 +370,7 @@ impl GcWorker {
     while let Some(ptr) = next.take() {
       let mut targets = Vec::new();
       {
-        let slot = self.block_cache.read(ptr, table)?.for_write();
+        let slot = self.block_cache.read(ptr, table).await?.for_write().await;
 
         let mut node = slot.as_page().deserialize::<BTreeNode>()?;
         let leaf = node.as_leaf_mut()?;
@@ -379,7 +398,7 @@ impl GcWorker {
         }
 
         if !targets.is_empty() {
-          self.serialize_and_log(slot, &node, table.get_id())?;
+          self.serialize_and_log(slot, &node, table.get_id()).await?;
         }
       };
       for ptr in targets {
@@ -391,7 +410,7 @@ impl GcWorker {
     Ok(buffered_task)
   }
 
-  fn handle_task(
+  async fn handle_task(
     &self,
     current: &mut GcCycle,
     task: &GcTask,
@@ -404,18 +423,18 @@ impl GcWorker {
 
     let inner = match &task.inner {
       TaskType::Uninit => {
-        let ptr = self.get_predecessor(&task.table)?;
+        let ptr = self.get_predecessor(&task.table).await?;
         let task = GcTask::check_leaf_init(ptr, task.table.clone());
         current.tasks.push(task);
         return Ok(());
       }
       TaskType::TrimEntry(ptr) => {
-        let result = self.trim_entry(*ptr, &task.table)?;
+        let result = self.trim_entry(*ptr, &task.table).await?;
         current.apply_release(result, &task.table);
         return Ok(());
       }
       TaskType::ReleaseEntry(ptr) => {
-        if let Some(ptr) = self.release_entry(*ptr, &task.table)? {
+        if let Some(ptr) = self.release_entry(*ptr, &task.table).await? {
           let task = GcTask::release_entry(ptr, task.table.clone());
           current.tasks.push(task);
         };
@@ -433,7 +452,8 @@ impl GcWorker {
       let min_version = self.version_controller.min_version();
       let slot = self
         .block_cache
-        .read(inner.pointer, &task.table)?
+        .read(inner.pointer, &task.table)
+        .await?
         .for_read();
       let node = slot.as_page().view::<BTreeNodeView>()?.into_leaf()?;
       let mut iter = node.get_entries();
@@ -476,12 +496,14 @@ impl GcWorker {
       node.get_next()
     };
 
-    let buffered = self.release_leaf(
-      &task.table,
-      release_candidates,
-      inner.pointer,
-      &mut current.tasks,
-    )?;
+    let buffered = self
+      .release_leaf(
+        &task.table,
+        release_candidates,
+        inner.pointer,
+        &mut current.tasks,
+      )
+      .await?;
     for task in tasks.into_iter().chain(buffered) {
       current.tasks.push(task);
     }
@@ -507,7 +529,7 @@ impl GcWorker {
     Ok(())
   }
 
-  fn run_tick(
+  async fn run_tick(
     &self,
     cycle: &mut Option<GcCycle>,
     batch_size: usize,
@@ -521,13 +543,14 @@ impl GcWorker {
 
     for _ in 0..batch_size {
       let Some(task) = current.tasks.pop() else {
-        self.finalize_cycle(current)?;
+        self.finalize_cycle(current).await?;
         *cycle = None;
         return Ok(());
       };
 
-      if let Err(err) =
-        self.handle_task(current, &task, compact_threshold, compact_min_size)
+      if let Err(err) = self
+        .handle_task(current, &task, compact_threshold, compact_min_size)
+        .await
       {
         current.tasks.push(task);
         return Err(err);
@@ -537,7 +560,7 @@ impl GcWorker {
     Ok(())
   }
 
-  fn release_tables(
+  async fn release_tables(
     &self,
     release_queue: &MpscQueue<DropTableCommitted>,
     steps: &mut TableSteps,
@@ -551,7 +574,7 @@ impl GcWorker {
 
     let mut failed = Vec::new();
     for table in steps.extract_unpinned() {
-      if let Err(err) = table.truncate() {
+      if let Err(err) = table.truncate().await {
         error!("gc release table failed: {err}");
         failed.push(table);
         continue;

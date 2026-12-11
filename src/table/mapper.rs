@@ -40,9 +40,9 @@ pub struct TableMapper {
   last_table_id: AtomicTableId,
 }
 impl TableMapper {
-  pub fn open_new(io_pool: Arc<IOPool>) -> Result<(Self, TableMetadata)> {
+  pub async fn open_new(io_pool: Arc<IOPool>) -> Result<(Self, TableMetadata)> {
     let filename = to_path(META_TABLE);
-    let disk = BlockIOHandle::new(io_pool.open_dynamic_sized(&filename)?);
+    let disk = BlockIOHandle::new(io_pool.open_dynamic_sized(&filename).await?);
     let init = TableMetadata::new(META_TABLE_ID, META_TABLE.into_owned(), filename);
     let metadata = TableHandle::new(&init, disk);
     Ok((
@@ -55,8 +55,8 @@ impl TableMapper {
       init,
     ))
   }
-  pub fn open_exists(io_pool: Arc<IOPool>, init: &TableMetadata) -> Result<Self> {
-    let disk = BlockIOHandle::new(io_pool.open_dynamic_sized(init.get_filename())?);
+  pub async fn open_exists(io_pool: Arc<IOPool>, init: &TableMetadata) -> Result<Self> {
+    let disk = BlockIOHandle::new(io_pool.open_dynamic_sized(init.get_filename()).await?);
     let metadata = TableHandle::new(init, disk);
     Ok(Self {
       open_handles: Default::default(),
@@ -66,8 +66,14 @@ impl TableMapper {
     })
   }
 
-  pub fn create_handle(&self, table_meta: &TableMetadata) -> Result<TableHandleRef> {
-    let io = self.io_pool.open_dynamic_sized(table_meta.get_filename())?;
+  pub async fn create_handle(
+    &self,
+    table_meta: &TableMetadata,
+  ) -> Result<TableHandleRef> {
+    let io = self
+      .io_pool
+      .open_dynamic_sized(table_meta.get_filename())
+      .await?;
     let handle = BlockIOHandle::new(io);
     Ok(Arc::new(TableHandle::new(table_meta, handle)))
   }
@@ -80,7 +86,7 @@ impl TableMapper {
    * advances the next table id, and removes `.db` files in the base directory that
    * were not supplied by the replay result.
    */
-  pub fn replay<Iter: Iterator<Item = (TableMetadata, TableHandleRef)>>(
+  pub async fn replay<Iter: Iterator<Item = (TableMetadata, TableHandleRef)>>(
     &self,
     iter: Iter,
     metadata: &TableMetadata,
@@ -105,7 +111,7 @@ impl TableMapper {
     }
 
     for filename in exists {
-      self.io_pool.truncate(&filename)?;
+      self.io_pool.truncate(&filename).await?;
     }
     Ok(())
   }

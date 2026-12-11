@@ -1,11 +1,9 @@
-use std::{
-  mem::ManuallyDrop,
-  ptr::null_mut,
-  sync::{atomic::Ordering, Arc},
-};
+use std::{mem::ManuallyDrop, sync::Arc};
 
-use super::{create_task, TaskFulfiller};
-use crate::utils::{loom::AtomicPtr, ExclusivePin, SharedToken};
+use crate::{
+  background::AtomicWaker,
+  utils::{ExclusivePin, SharedToken},
+};
 
 pub struct RundownGuard<'a> {
   token: ManuallyDrop<SharedToken<'a>>,
@@ -50,18 +48,19 @@ impl Drop for OwnedRundownGuard {
 }
 
 /**
- * Rundown protection, as in the Windows kernel: once `close` begins, new guards
- * are refused, and `close` returns only after every guard has been released.
+ * Rundown protection: `close` is deferred until every guard handed out by
+ * `protect` has been released, and once `close` completes no new guard is
+ * granted.
  */
 pub struct RundownProtection {
   pin: ExclusivePin,
-  closer: AtomicPtr<()>,
+  closer: AtomicWaker,
 }
 impl RundownProtection {
   pub fn new() -> Self {
     Self {
       pin: ExclusivePin::new(),
-      closer: AtomicPtr::new(null_mut()),
+      closer: AtomicWaker::new(),
     }
   }
 
@@ -82,40 +81,20 @@ impl RundownProtection {
   }
 
   fn release(&self) {
-    let ptr = self.closer.swap(null_mut(), Ordering::AcqRel);
-    if ptr.is_null() {
-      return;
-    }
-    let closer = unsafe { TaskFulfiller::<()>::from_raw(ptr) };
-    closer.fulfill(());
+    self.closer.wake();
   }
 
-  pub fn close(&self) {
+  pub async fn close(&self) {
     if self.is_closed() {
       return;
     }
-    loop {
-      let (tx, rx) = create_task::<()>();
-      // The last release swaps this slot too, so it either takes this fulfiller
-      // or this swap acquires its decrement before the retry below.
-      let prev = self
-        .closer
-        .swap(TaskFulfiller::into_raw(tx), Ordering::AcqRel);
-      debug_assert!(prev.is_null());
-      if self.try_close() {
-        return;
-      }
-      rx.wait().unwrap();
-    }
-  }
-}
-impl Drop for RundownProtection {
-  fn drop(&mut self) {
-    let ptr = self.closer.swap(null_mut(), Ordering::AcqRel);
-    if ptr.is_null() {
+    if self.try_close() {
       return;
     }
-    let _ = unsafe { TaskFulfiller::<()>::from_raw(ptr) };
+    self
+      .closer
+      .poll_with(|| self.try_close().then_some(()))
+      .await
   }
 }
 

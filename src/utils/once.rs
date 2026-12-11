@@ -24,18 +24,6 @@ impl<T> OnceBox<T> {
     self.publish(value).map(|_| ())
   }
 
-  /**
-   * Racing callers may each run `init`, since none of them waits for another.
-   * Only the first published result is kept, and the rest are dropped.
-   */
-  pub fn get_or_init(&self, init: impl FnOnce() -> T) -> &T {
-    if let Some(value) = self.get() {
-      return value;
-    }
-    let (Ok(value) | Err(value)) = self.publish(init());
-    value
-  }
-
   fn publish(&self, value: T) -> Result<&T, &T> {
     let new = Box::into_raw(Box::new(value));
     let Err(prev) =

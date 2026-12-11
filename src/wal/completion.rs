@@ -10,11 +10,11 @@ use crossbeam_skiplist::SkipSet;
 use crossbeam_utils::Backoff;
 
 use super::{
-  AppendOrder, AtomicWriteSeq, BatchedWrite, FsyncResult, LogRecord, SegmentGeneration,
-  WriteSeq, WAL_BLOCK_SIZE,
+  AppendOrder, AtomicWriteSeq, FsyncResult, LogRecord, SegmentGeneration, WriteSeq,
+  WAL_BLOCK_SIZE,
 };
 use crate::{
-  background::ThreadParker,
+  background::{AsyncTask, ThreadParker},
   disk::{AtomicDiskPointer, Pointer},
   utils::{AtomicBitmap, AtomicSizedBitmap, BatchQueue, OnceBox},
 };
@@ -56,7 +56,7 @@ impl AppendCompletion {
 enum WriteCompletionTrial {
   Err(io::ErrorKind),
   Completed,
-  Advance(Pointer, BatchedWrite),
+  Advance(Pointer, AsyncTask<io::Result<()>>),
 }
 
 /**
@@ -65,7 +65,7 @@ enum WriteCompletionTrial {
  * broken every later wait must fail.
  */
 pub struct WriteCompletion {
-  queue: SegQueue<(Pointer, BatchedWrite)>,
+  queue: SegQueue<(Pointer, AsyncTask<io::Result<()>>)>,
   frontier: AtomicDiskPointer,
   completed: AtomicBitmap,
   error: OnceBox<io::ErrorKind>,
@@ -114,12 +114,12 @@ impl WriteCompletion {
     None
   }
 
-  fn handle_trail(&self, trial: WriteCompletionTrial) -> Option<io::Result<()>> {
+  async fn handle_trial(&self, trial: WriteCompletionTrial) -> Option<io::Result<()>> {
     match trial {
       WriteCompletionTrial::Err(kind) => Some(Err(kind.into())),
       WriteCompletionTrial::Completed => Some(Ok(())),
       WriteCompletionTrial::Advance(ptr, batched) => {
-        if let Err(err) = batched.wait() {
+        if let Err(err) = batched.await {
           let _ = self.error.set(err.kind());
           self.parker.wake_all();
           return Some(Err(err));
@@ -132,44 +132,26 @@ impl WriteCompletion {
     }
   }
 
-  pub fn wait_until(&self, threshold: Pointer) -> io::Result<()> {
-    let backoff = Backoff::new();
-    loop {
-      while !backoff.is_completed() {
-        if let Some(trial) = self.try_wait(threshold) {
-          if let Some(result) = self.handle_trail(trial) {
-            return result;
-          }
-          continue;
-        }
-        backoff.snooze();
+  pub async fn wait_until(&self, threshold: Pointer) -> io::Result<()> {
+    if let Some(trial) = self.try_wait(threshold) {
+      if let Some(result) = self.handle_trial(trial).await {
+        return result;
       }
+    }
 
-      if let Some(trial) = self.parker.park_or_cancel(|| self.try_wait(threshold)) {
-        if let Some(result) = self.handle_trail(trial) {
-          return result;
-        }
+    loop {
+      let Some(trial) = self.parker.poll_with(|| self.try_wait(threshold)).await else {
+        continue;
+      };
+      if let Some(result) = self.handle_trial(trial).await {
+        return result;
       }
-      backoff.reset();
     }
   }
 
-  pub fn register(&self, ptr: Pointer, batch: BatchedWrite) {
+  pub fn register(&self, ptr: Pointer, batch: AsyncTask<io::Result<()>>) {
     self.queue.push((ptr, batch));
     self.parker.wake_once();
-  }
-
-  fn drain(&self) {
-    while let Some((ptr, batched)) = self.queue.pop() {
-      let _ = batched.wait();
-      self.completed.insert(ptr);
-      self.try_advance(self.frontier.load(Ordering::Acquire));
-    }
-  }
-}
-impl Drop for WriteCompletion {
-  fn drop(&mut self) {
-    self.drain();
   }
 }
 
@@ -226,12 +208,12 @@ impl SyncCompletion {
     None
   }
 
-  fn handle_trial(&self, trial: SyncCompletionTrial) -> Option<io::Result<()>> {
+  async fn handle_trial(&self, trial: SyncCompletionTrial) -> Option<io::Result<()>> {
     match trial {
       SyncCompletionTrial::Err(kind) => Some(Err(kind.into())),
       SyncCompletionTrial::Completed => Some(Ok(())),
       SyncCompletionTrial::Advance(gen, pending) => {
-        if let Err(err) = pending.wait() {
+        if let Err(err) = pending.await {
           self.failover(err.kind());
           return Some(Err(err));
         }
@@ -250,25 +232,20 @@ impl SyncCompletion {
    * lookup for a particular fsync result. When this returns successfully, at least
    * that many queued segment sync operations have completed.
    */
-  pub fn wait_until(&self, generation: SegmentGeneration) -> io::Result<()> {
-    let backoff = Backoff::new();
-    loop {
-      while !backoff.is_completed() {
-        if let Some(trial) = self.try_wait(generation) {
-          if let Some(result) = self.handle_trial(trial) {
-            return result;
-          }
-          continue;
-        }
-        backoff.snooze();
+  pub async fn wait_until(&self, generation: SegmentGeneration) -> io::Result<()> {
+    if let Some(trial) = self.try_wait(generation) {
+      if let Some(result) = self.handle_trial(trial).await {
+        return result;
       }
+    }
 
-      if let Some(trial) = self.parker.park_or_cancel(|| self.try_wait(generation)) {
-        if let Some(result) = self.handle_trial(trial) {
-          return result;
-        }
+    loop {
+      let Some(trial) = self.parker.poll_with(|| self.try_wait(generation)).await else {
+        continue;
+      };
+      if let Some(result) = self.handle_trial(trial).await {
+        return result;
       }
-      backoff.reset();
     }
   }
 
@@ -282,9 +259,9 @@ impl SyncCompletion {
     }
   }
 
-  pub fn drain(&self) {
+  pub async fn drain(&self) {
     while let Some((gen, pending)) = self.queue.pop() {
-      let _ = pending.wait();
+      let _ = pending.await;
       self.completed.insert(gen);
       self.try_advance(self.frontier.load(Ordering::Acquire));
     }

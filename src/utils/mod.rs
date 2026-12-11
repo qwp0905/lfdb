@@ -53,3 +53,6 @@ pub use ms_queue::*;
 
 mod once;
 pub use once::*;
+
+mod slot_pool;
+pub use slot_pool::*;

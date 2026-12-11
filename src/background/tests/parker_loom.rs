@@ -1,4 +1,4 @@
-use std::array::from_fn;
+use std::{array::from_fn, future::Future, pin::pin};
 
 use loom::{
   cell::UnsafeCell,
@@ -7,6 +7,7 @@ use loom::{
 };
 
 use super::*;
+use crate::background::ThreadWaker;
 
 const SLOTS: usize = 16;
 
@@ -75,9 +76,28 @@ fn model(f: impl Fn() + Sync + Send + 'static) {
 }
 
 /**
+ * Parks right after every pending poll, with no backoff, because each poll of
+ * `poll_with` pushes an entry and spinning re-polls would only multiply
+ * interleavings. Spurious wakeups come from explicit unparks instead.
+ */
+fn wait_on<T>(future: impl Future<Output = T>) -> T {
+  let mut future = pin!(future);
+  let waker = ThreadWaker::init();
+  let mut context = task::Context::from_waker(&waker);
+  loop {
+    if let task::Poll::Ready(value) = future.as_mut().poll(&mut context) {
+      return value;
+    }
+    ThreadWaker::park();
+  }
+}
+
+/**
  * Shares a value with spawned threads without a reference count, whose atomics
  * loom would otherwise explore as interleavings unrelated to the parker.
- * Every thread holding the value must be joined before this drops.
+ * Every thread holding the value must be joined before this drops. A failed
+ * execution unwinds after loom has torn down, where the parker's drop cannot
+ * touch its atomics, so the value is leaked to let the failure surface.
  */
 struct Static<T: 'static>(&'static T);
 impl<T> Static<T> {
@@ -97,6 +117,9 @@ impl<T> Deref for Static<T> {
 }
 impl<T> Drop for Static<T> {
   fn drop(&mut self) {
+    if std::thread::panicking() {
+      return;
+    }
     drop(unsafe { Box::from_raw(self.0 as *const T as *mut T) });
   }
 }
@@ -131,8 +154,8 @@ impl Work {
     }
   }
 
-  fn wait(&self) {
-    while self.parker.park_or_cancel(|| self.take()).is_none() {}
+  async fn wait(&self) {
+    while self.parker.poll_with(|| self.take()).await.is_none() {}
   }
 
   fn produce(&self) {
@@ -143,7 +166,16 @@ impl Work {
 
 fn spawn_waiter(work: &Static<Work>) -> thread::JoinHandle<()> {
   let work = work.get();
-  thread::spawn(move || work.wait())
+  thread::spawn(move || wait_on(work.wait()))
+}
+
+fn spawn_producer(work: &Static<Work>, count: usize) -> thread::JoinHandle<()> {
+  let work = work.get();
+  thread::spawn(move || {
+    for _ in 0..count {
+      work.produce();
+    }
+  })
 }
 
 #[test]
@@ -151,8 +183,9 @@ fn waiter_receives_produced_work() {
   model(|| {
     let work = Work::new();
     let waiter = spawn_waiter(&work);
+    let producer = spawn_producer(&work, 1);
 
-    work.produce();
+    producer.join().unwrap();
     waiter.join().unwrap();
   });
 }
@@ -162,9 +195,40 @@ fn every_waiter_receives_work() {
   model(|| {
     let work = Work::new();
     let waiters = [spawn_waiter(&work), spawn_waiter(&work)];
+    let producers = [spawn_producer(&work, 1), spawn_producer(&work, 1)];
 
-    work.produce();
-    work.produce();
+    for producer in producers {
+      producer.join().unwrap();
+    }
+    for waiter in waiters {
+      waiter.join().unwrap();
+    }
+  });
+}
+
+/**
+ * The producer takes its own work back right after waking a waiter, as a fast
+ * path acquire would, so the woken waiter finds nothing and must go back to
+ * sleep instead of handing the wake to the other sleeping waiter.
+ */
+#[test]
+fn barged_wake_does_not_circulate() {
+  model(|| {
+    let work = Work::new();
+    let waiters = [spawn_waiter(&work), spawn_waiter(&work)];
+    let producer = {
+      let work = work.get();
+      thread::spawn(move || {
+        work.produce();
+        let barged = work.take().is_some();
+        work.produce();
+        if barged {
+          work.produce();
+        }
+      })
+    };
+
+    producer.join().unwrap();
     for waiter in waiters {
       waiter.join().unwrap();
     }
@@ -180,15 +244,25 @@ fn wake_all_releases_every_waiter() {
       let parker = parker.get();
       let closed = closed.get();
       thread::spawn(move || {
-        while parker
-          .park_or_cancel(|| closed.load(Ordering::Acquire).then_some(()))
-          .is_none()
-        {}
+        wait_on(async {
+          while parker
+            .poll_with(|| closed.load(Ordering::Acquire).then_some(()))
+            .await
+            .is_none()
+          {}
+        })
       })
     });
+    let closer = {
+      let parker = parker.get();
+      let closed = closed.get();
+      thread::spawn(move || {
+        closed.store(true, Ordering::Release);
+        parker.wake_all();
+      })
+    };
 
-    closed.store(true, Ordering::Release);
-    parker.wake_all();
+    closer.join().unwrap();
     for waiter in waiters {
       waiter.join().unwrap();
     }
@@ -204,23 +278,31 @@ fn stale_entry_does_not_steal_wake_from_other_waiter() {
       let first = first.get();
       let second = second.get();
       thread::spawn(move || {
-        first.wait();
-        second.wait();
+        wait_on(first.wait());
+        wait_on(second.wait());
       })
     };
     let staying = spawn_waiter(&first);
+    let producer = {
+      let moving = moving.thread().clone();
+      let first = first.get();
+      let second = second.get();
+      thread::spawn(move || {
+        moving.unpark();
+        first.produce();
+        first.produce();
+        second.produce();
+      })
+    };
 
-    moving.thread().unpark();
-    first.produce();
-    first.produce();
-    second.produce();
+    producer.join().unwrap();
     moving.join().unwrap();
     staying.join().unwrap();
   });
 }
 
 #[test]
-fn spurious_unpark_does_not_lose_wake() {
+fn spurious_wake_does_not_lose_wake() {
   model(|| {
     let work = Work::new();
     let waiter = spawn_waiter(&work);
@@ -228,9 +310,60 @@ fn spurious_unpark_does_not_lose_wake() {
       let thread = waiter.thread().clone();
       thread::spawn(move || thread.unpark())
     };
+    let producer = spawn_producer(&work, 1);
 
-    work.produce();
     unparker.join().unwrap();
+    producer.join().unwrap();
+    waiter.join().unwrap();
+  });
+}
+
+/**
+ * The cancelled waiter models an acquire dropped mid-wait: work it already took
+ * goes back, as a dropped permit would be released, so the other waiter is owed
+ * exactly one wake either way.
+ */
+#[test]
+fn cancelled_waiter_forwards_wake() {
+  model(|| {
+    let work = Work::new();
+    let cancelled = {
+      let work = work.get();
+      thread::spawn(move || {
+        let mut waiting = pin!(work.wait());
+        let mut context = task::Context::from_waker(task::Waker::noop());
+        if waiting.as_mut().poll(&mut context).is_ready() {
+          work.produce();
+        }
+      })
+    };
+    let waiter = spawn_waiter(&work);
+    let producer = spawn_producer(&work, 1);
+
+    cancelled.join().unwrap();
+    producer.join().unwrap();
+    waiter.join().unwrap();
+  });
+}
+
+#[test]
+fn repoll_with_new_waker_is_woken() {
+  model(|| {
+    let work = Work::new();
+    let waiter = {
+      let work = work.get();
+      thread::spawn(move || {
+        let mut waiting = pin!(work.wait());
+        let mut context = task::Context::from_waker(task::Waker::noop());
+        if waiting.as_mut().poll(&mut context).is_ready() {
+          return;
+        }
+        wait_on(waiting);
+      })
+    };
+    let producer = spawn_producer(&work, 1);
+
+    producer.join().unwrap();
     waiter.join().unwrap();
   });
 }

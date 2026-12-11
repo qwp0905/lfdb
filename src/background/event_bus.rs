@@ -3,10 +3,12 @@ use std::{
   collections::HashMap,
   marker::PhantomData,
   sync::{Arc, Weak},
-  thread::{current, Thread},
+  task::Waker,
 };
 
-use crate::utils::{MpscQueue, OnceBox};
+use crate::utils::MpscQueue;
+
+use super::AtomicWaker;
 
 /**
  * Subscriber for events that may be observed by multiple consumers.
@@ -132,12 +134,12 @@ enum Route {
  * model is still exclusive: a type is either an owned hand-off event or a shared
  * notification event, never both.
  */
-pub struct EventRouter {
+pub struct EventRouter<'a> {
   handlers: HashMap<TypeId, Route>,
-  event_bus: Arc<EventBus>,
+  event_bus: &'a EventBus,
 }
-impl EventRouter {
-  pub fn new(event_bus: Arc<EventBus>) -> Self {
+impl<'a> EventRouter<'a> {
+  pub fn new(event_bus: &'a EventBus) -> Self {
     Self {
       handlers: HashMap::new(),
       event_bus,
@@ -179,7 +181,6 @@ impl EventRouter {
   }
 
   pub unsafe fn run_tick(&mut self) {
-    self.event_bus.waker.get_or_init(current);
     while let Some(msg) = unsafe { self.event_bus.queue.pop() } {
       match msg {
         EventMsg::Publish(event) => self.route(event),
@@ -220,6 +221,13 @@ impl EventRouter {
       }
       Route::Tombstone => {}
     };
+  }
+
+  pub fn register_waker(&self, waker: &Waker) {
+    self.event_bus.waker.register(waker)
+  }
+  pub fn has_events(&self) -> bool {
+    !self.event_bus.queue.is_empty()
   }
 }
 
@@ -319,18 +327,13 @@ enum EventMsg {
 
 pub struct EventBus {
   queue: MpscQueue<EventMsg>,
-  waker: OnceBox<Thread>,
+  waker: AtomicWaker,
 }
 impl EventBus {
   pub fn new() -> Self {
     let queue = MpscQueue::new();
-    let waker = OnceBox::new();
+    let waker = AtomicWaker::new();
     Self { queue, waker }
-  }
-  fn wake(&self) {
-    if let Some(waker) = self.waker.get() {
-      waker.unpark();
-    }
   }
 
   fn bind_shared<E, S>(&self, subscriber: Weak<S>)
@@ -342,7 +345,7 @@ impl EventBus {
     self
       .queue
       .push(EventMsg::SubShared(TypeId::of::<E>(), Box::new(adapter)));
-    self.wake();
+    self.waker.wake();
   }
   fn bind_owned<E, S>(&self, subscriber: Weak<S>)
   where
@@ -353,7 +356,7 @@ impl EventBus {
     self
       .queue
       .push(EventMsg::SubOwned(TypeId::of::<E>(), Box::new(adapter)));
-    self.wake();
+    self.waker.wake();
   }
 
   pub fn register<S>(&self, subscriber: &Arc<S>)
@@ -367,7 +370,7 @@ impl EventBus {
 
   pub fn publish<E: Any + Send + Sync>(&self, event: E) {
     self.queue.push(EventMsg::Publish(Box::new(event)));
-    self.wake();
+    self.waker.wake();
   }
   pub fn batch_publish<E, I>(&self, mut events: I)
   where
@@ -381,7 +384,7 @@ impl EventBus {
     for event in events {
       self.queue.push(EventMsg::Publish(Box::new(event)));
     }
-    self.wake();
+    self.waker.wake();
   }
 }
 

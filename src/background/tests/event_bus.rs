@@ -29,8 +29,8 @@ fn test_simple() {
 
   let h = Arc::new(H);
 
-  let bus = Arc::new(EventBus::new());
-  let mut router = EventRouter::new(bus.clone());
+  let bus = EventBus::new();
+  let mut router = EventRouter::new(&bus);
   bus.register(&h);
 
   let e1c = 10;
@@ -73,8 +73,8 @@ fn test_shared() {
   let s1 = Arc::new(S1);
   let s2 = Arc::new(S2);
 
-  let ev = Arc::new(EventBus::new());
-  let mut router = EventRouter::new(ev.clone());
+  let ev = EventBus::new();
+  let mut router = EventRouter::new(&ev);
   ev.register(&s1);
   ev.register(&s2);
 
@@ -100,8 +100,8 @@ fn test_owned_event_before_register_is_delivered() {
   }
   binding_events!(S { owned: [EV] });
 
-  let bus = Arc::new(EventBus::new());
-  let mut router = EventRouter::new(bus.clone());
+  let bus = EventBus::new();
+  let mut router = EventRouter::new(&bus);
 
   bus.publish(EV);
   unsafe { router.run_tick() };

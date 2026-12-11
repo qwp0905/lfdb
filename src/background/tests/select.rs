@@ -1,14 +1,36 @@
 use std::{
+  future::Future,
+  pin::pin,
   sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
   },
-  thread::{sleep, spawn},
-  time::Duration,
+  task::{Context, Poll, Wake, Waker},
+  thread::spawn,
 };
 
 use super::*;
-use crate::background::{create_task, AsyncTask};
+use crate::background::{block_on, create_task, AsyncTask};
+
+struct WakeCounter(AtomicUsize);
+impl WakeCounter {
+  fn get(&self) -> usize {
+    self.0.load(Ordering::SeqCst)
+  }
+}
+impl Wake for WakeCounter {
+  fn wake(self: Arc<Self>) {
+    self.wake_by_ref();
+  }
+  fn wake_by_ref(self: &Arc<Self>) {
+    self.0.fetch_add(1, Ordering::SeqCst);
+  }
+}
+
+fn counting_waker() -> (Waker, Arc<WakeCounter>) {
+  let counter = Arc::new(WakeCounter(AtomicUsize::new(0)));
+  (Waker::from(counter.clone()), counter)
+}
 
 struct Tracked(Arc<AtomicUsize>);
 impl Drop for Tracked {
@@ -18,7 +40,13 @@ impl Drop for Tracked {
 }
 
 #[test]
-fn test_finished_task_is_selected_and_rest_remain() {
+fn test_empty_select_returns_none() {
+  let mut select = Select::<AsyncTask<usize>>::new();
+  assert!(block_on(select.select()).is_none());
+}
+
+#[test]
+fn test_ready_task_is_selected_and_rest_remain() {
   let (_pending, rx1) = create_task::<usize>();
   let (tx2, rx2) = create_task::<usize>();
   let mut select = Select::new();
@@ -26,44 +54,34 @@ fn test_finished_task_is_selected_and_rest_remain() {
   select.push(rx2);
 
   tx2.fulfill(2);
-  assert_eq!(select.select().expect("should be fulfilled"), 2);
+  assert_eq!(block_on(select.select()), Some(2));
   assert_eq!(select.len(), 1);
 }
 
 #[test]
-fn test_select_blocks_until_fulfilled() {
+fn test_pending_select_is_woken_by_any_task() {
   let (_pending, rx1) = create_task::<usize>();
   let (tx2, rx2) = create_task::<usize>();
   let mut select = Select::new();
   select.push(rx1);
   select.push(rx2);
 
-  spawn(move || {
-    sleep(Duration::from_millis(100));
-    tx2.fulfill(5);
-  });
-  assert_eq!(select.select().expect("should be fulfilled"), 5);
-}
+  let (waker, wakes) = counting_waker();
+  let mut context = Context::from_waker(&waker);
+  let mut selecting = pin!(select.select());
+  assert!(selecting.as_mut().poll(&mut context).is_pending());
 
-#[test]
-fn test_disconnected_task_is_reported() {
-  let (tx, rx) = create_task::<usize>();
-  let mut select = Select::new();
-  select.push(rx);
-
-  drop(tx);
-  assert!(matches!(select.select(), Err(WaitDisconnectedError)));
-}
-
-#[test]
-fn test_empty_select_does_not_block() {
-  let mut select = Select::<AsyncTask<usize>>::new();
-  assert!(matches!(select.select(), Err(WaitDisconnectedError)));
+  tx2.fulfill(2);
+  assert_eq!(wakes.get(), 1);
+  assert!(matches!(
+    selecting.as_mut().poll(&mut context),
+    Poll::Ready(Some(2))
+  ));
 }
 
 #[test]
 fn test_every_result_is_selected_once() {
-  const N: usize = 8;
+  const N: usize = 4;
   let mut select = Select::with_capacity(N);
   let mut senders = Vec::with_capacity(N);
   for _ in 0..N {
@@ -74,17 +92,41 @@ fn test_every_result_is_selected_once() {
 
   spawn(move || {
     for (i, tx) in senders.into_iter().enumerate().rev() {
-      sleep(Duration::from_millis(10));
       tx.fulfill(i);
     }
   });
 
   let mut results = Vec::with_capacity(N);
-  while !select.is_empty() {
-    results.push(select.select().expect("should be fulfilled"));
+  while let Some(result) = block_on(select.select()) {
+    results.push(result);
   }
   results.sort();
   assert_eq!(results, (0..N).collect::<Vec<_>>());
+}
+
+#[test]
+fn test_tasks_beyond_capacity_are_selected_once() {
+  const CAPACITY: usize = 2;
+  const TOTAL: usize = CAPACITY * 3;
+  let mut select = Select::with_capacity(CAPACITY);
+  let mut senders = Vec::with_capacity(TOTAL);
+  for _ in 0..TOTAL {
+    let (tx, rx) = create_task::<usize>();
+    select.push(rx);
+    senders.push(tx);
+  }
+  assert_eq!(select.len(), TOTAL);
+
+  for (i, tx) in senders.into_iter().enumerate().rev() {
+    tx.fulfill(i);
+  }
+
+  let mut results = Vec::with_capacity(TOTAL);
+  while let Some(result) = block_on(select.select()) {
+    results.push(result);
+  }
+  results.sort();
+  assert_eq!(results, (0..TOTAL).collect::<Vec<_>>());
 }
 
 #[test]

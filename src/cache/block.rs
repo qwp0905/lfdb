@@ -1,15 +1,14 @@
 use std::{
   cell::UnsafeCell,
   mem::{ManuallyDrop, MaybeUninit},
-  sync::{atomic::Ordering, Mutex, MutexGuard, RwLock},
+  sync::{atomic::Ordering, RwLock},
 };
 
 use crate::{
-  background::TryWaitError,
   disk::{PendingIO, Pointer},
   page::{PageRef, PAGE_SIZE},
   table::TableHandleRef,
-  utils::{just_drop, SBox, ShortenedMutex, ShortenedRwLock},
+  utils::{just_drop, AsyncMutex, AsyncMutexGuard, SBox, ShortenedRwLock},
   wal::{AtomicWriteSeq, WriteSeq},
   Error, Result,
 };
@@ -23,7 +22,7 @@ use crate::{
 pub struct BlockLatch<'a> {
   metadata: &'a BlockMetadata,
   dirty: &'a AtomicWriteSeq,
-  _guard: MutexGuard<'a, ()>,
+  _guard: AsyncMutexGuard<'a, ()>,
 }
 impl<'a> BlockLatch<'a> {
   pub fn apply(&mut self, page: PageRef<PAGE_SIZE>, write_seq: WriteSeq) {
@@ -34,10 +33,24 @@ impl<'a> BlockLatch<'a> {
 
 const CLEAN: WriteSeq = WriteSeq::MAX;
 
-pub struct DirtySnapshot<'a> {
-  snapshot: ManuallyDrop<SBox<PageRef<PAGE_SIZE>>>,
+struct DirtyRollback<'a> {
   block: &'a CachedBlock,
   write_seq: WriteSeq,
+}
+impl<'a> DirtyRollback<'a> {
+  const fn new(block: &'a CachedBlock, write_seq: WriteSeq) -> Self {
+    Self { block, write_seq }
+  }
+}
+impl<'a> Drop for DirtyRollback<'a> {
+  fn drop(&mut self) {
+    self.block.rollback_dirty(self.write_seq);
+  }
+}
+
+pub struct DirtySnapshot<'a> {
+  snapshot: SBox<PageRef<PAGE_SIZE>>,
+  rollback: DirtyRollback<'a>,
 }
 impl<'a> DirtySnapshot<'a> {
   const fn new(
@@ -46,72 +59,20 @@ impl<'a> DirtySnapshot<'a> {
     write_seq: WriteSeq,
   ) -> Self {
     Self {
-      snapshot: ManuallyDrop::new(snapshot),
-      block,
-      write_seq,
+      snapshot,
+      rollback: DirtyRollback::new(block, write_seq),
     }
   }
 
-  pub const fn get_write_seq(&self) -> WriteSeq {
-    self.write_seq
-  }
-
-  pub fn submit(self) -> PendingDirty<'a> {
-    let mut this = ManuallyDrop::new(self);
-    let page = unsafe { ManuallyDrop::take(&mut this.snapshot) };
-    let pending = ManuallyDrop::new(this.block.submit_page(page));
-    PendingDirty {
-      pending,
-      block: this.block,
-      write_seq: this.write_seq,
-    }
-  }
-}
-impl<'a> Drop for DirtySnapshot<'a> {
-  fn drop(&mut self) {
-    unsafe { ManuallyDrop::drop(&mut self.snapshot) };
-    self.block.rollback_dirty(self.write_seq);
-  }
-}
-
-pub struct PendingDirty<'a> {
-  pending: ManuallyDrop<PendingIO>,
-  block: &'a CachedBlock,
-  write_seq: WriteSeq,
-}
-impl<'a> PendingDirty<'a> {
-  pub fn try_finalize(self) -> std::result::Result<Result, TryWaitError<Self>> {
-    let mut this = ManuallyDrop::new(self);
-    let pending = unsafe { ManuallyDrop::take(&mut this.pending) };
-    let result = match pending.try_wait() {
-      Ok(result) => result,
-      Err(TryWaitError::Disconnected) => {
-        this.block.rollback_dirty(this.write_seq);
-        return Err(TryWaitError::Disconnected);
-      }
-      Err(TryWaitError::Empty(pending)) => {
-        return Err(TryWaitError::Empty(Self {
-          pending: ManuallyDrop::new(pending),
-          block: this.block,
-          write_seq: this.write_seq,
-        }))
-      }
-    };
-    let Err(err) = result else {
-      return Ok(Ok(()));
-    };
-    this.block.rollback_dirty(this.write_seq);
-    Ok(Err(Error::IO(err)))
-  }
-
-  pub fn try_park(&self) -> bool {
-    self.pending.try_park()
-  }
-}
-impl<'a> Drop for PendingDirty<'a> {
-  fn drop(&mut self) {
-    unsafe { ManuallyDrop::drop(&mut self.pending) };
-    self.block.rollback_dirty(self.write_seq);
+  pub async fn submit(self) -> Result {
+    self
+      .rollback
+      .block
+      .submit_page(self.snapshot)
+      .await
+      .map_err(Error::IO)?;
+    let _ = ManuallyDrop::new(self.rollback);
+    Ok(())
   }
 }
 
@@ -119,30 +80,32 @@ impl<'a> Drop for PendingDirty<'a> {
  * Cached page for one table block.
  *
  * The page pointer can be atomically swapped when a new page version is
- * installed. `dirty` holds the write seq of the newest change not yet on disk. It
- * is written only under the latch and read without it.
+ * installed. `dirty` holds the write seq of the newest change not yet on disk.
+ * The latch is only needed where the page and `dirty` must be read or written as a
+ * pair; touching `dirty` alone is safe without it.
  */
 pub struct CachedBlock {
   metadata: UnsafeCell<MaybeUninit<BlockMetadata>>,
   dirty: AtomicWriteSeq,
-  latch: Mutex<()>,
+  latch: AsyncMutex<()>,
 }
 impl CachedBlock {
   #[inline]
-  pub const fn uninit() -> Self {
+  pub fn uninit() -> Self {
     Self {
       metadata: UnsafeCell::new(MaybeUninit::uninit()),
       dirty: AtomicWriteSeq::new(CLEAN),
-      latch: Mutex::new(()),
+      latch: AsyncMutex::new(()),
     }
   }
 
   #[inline]
-  pub fn latch(&self) -> BlockLatch<'_> {
+  pub async fn latch(&self) -> BlockLatch<'_> {
+    let _guard = self.latch.lock().await;
     BlockLatch {
       metadata: unsafe { self.metadata_ref() },
       dirty: &self.dirty,
-      _guard: self.latch.l(),
+      _guard,
     }
   }
 
@@ -155,11 +118,17 @@ impl CachedBlock {
     self.dirty.store(CLEAN, Ordering::Relaxed);
   }
 
+  /**
+   * Runs without the latch so it can be called from `Drop`. The only concurrent
+   * writer is `apply`, and either order ends with its newer seq, as under the
+   * latch. The brief window where the new page is paired with the old seq is
+   * invisible, since readers of the pair must wait for the writer's latch.
+   */
   fn rollback_dirty(&self, write_seq: WriteSeq) {
-    let _latch = self.latch();
-    if self.get_dirty().is_none() {
-      self.dirty.store(write_seq, Ordering::Relaxed);
-    }
+    let _ =
+      self
+        .dirty
+        .compare_exchange(CLEAN, write_seq, Ordering::Relaxed, Ordering::Relaxed);
   }
 
   #[inline]
@@ -192,8 +161,8 @@ impl CachedBlock {
       .write_async_with(metadata.pointer, static_ref, just_drop(page))
   }
 
-  pub fn flush_dirty(&self, boundary: WriteSeq) -> Option<DirtySnapshot<'_>> {
-    let _latch = self.latch();
+  pub async fn flush_dirty(&self, boundary: WriteSeq) -> Option<DirtySnapshot<'_>> {
+    let _latch = self.latch().await;
     let dirty = self.get_dirty()?;
     if dirty >= boundary {
       return None;

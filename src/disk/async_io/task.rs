@@ -89,6 +89,12 @@ impl OpenFlags {
 }
 
 pub enum BoundIOTask {
+  Pread {
+    offset: u64,
+    buf: &'static mut [u8],
+    file: Arc<File>,
+    fulfiller: TaskFulfiller<Result<usize>>,
+  },
   Pwrite {
     offset: u64,
     buf: &'static [u8],
@@ -115,9 +121,30 @@ pub enum BoundIOTask {
     file: Arc<File>,
     fulfiller: TaskFulfiller<Result<()>>,
   },
+  FileLen {
+    file: Arc<File>,
+    #[cfg(target_os = "linux")]
+    statx: Box<std::mem::MaybeUninit<libc::statx>>,
+    fulfiller: TaskFulfiller<Result<u64>>,
+  },
   Open {
     path: CString,
     flags: OpenFlags,
     fulfiller: TaskFulfiller<Result<usize>>,
+  },
+  RemoveFile {
+    path: CString,
+    fulfiller: TaskFulfiller<Result<()>>,
+  },
+  Exists {
+    path: CString,
+    #[cfg(target_os = "linux")]
+    statx: Box<std::mem::MaybeUninit<libc::statx>>,
+    fulfiller: TaskFulfiller<Result<bool>>,
+  },
+  Rename {
+    from: CString,
+    to: CString,
+    fulfiller: TaskFulfiller<Result<()>>,
   },
 }

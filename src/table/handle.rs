@@ -83,8 +83,8 @@ impl TableHandle {
   }
 
   #[inline]
-  pub fn truncate(&self) -> Result {
-    self.disk.truncate()
+  pub async fn truncate(&self) -> Result {
+    self.disk.truncate().await
   }
 
   /**

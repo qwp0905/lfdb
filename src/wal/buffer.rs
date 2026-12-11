@@ -1,7 +1,5 @@
 use std::{cell::Cell, io, mem::ManuallyDrop, sync::Arc};
 
-use crossbeam_utils::Backoff;
-
 use crate::{
   background::{create_task, AsyncTask, EventBus, OnceParker, TaskFulfiller},
   disk::Pointer,
@@ -94,8 +92,8 @@ impl SegmentBuffer {
     self.log_buffer.store_and_load(log_buffer)
   }
 
-  pub fn wait_completion(&self, pointer: Pointer) -> io::Result<()> {
-    self.write_completion.wait_until(pointer)
+  pub async fn wait_completion(&self, pointer: Pointer) -> io::Result<()> {
+    self.write_completion.wait_until(pointer).await
   }
 
   pub fn sync(&self) -> FsyncResult {
@@ -106,15 +104,8 @@ impl SegmentBuffer {
     self.generation
   }
 
-  pub fn wait_rotation(&self) {
-    let backoff = Backoff::new();
-    while !backoff.is_completed() {
-      if self.parker.is_woken() {
-        return;
-      }
-      backoff.snooze();
-    }
-    self.parker.park();
+  pub async fn wait_rotation(&self) {
+    self.parker.park().await;
   }
   pub const fn notify_rotation(&self) -> NotifyRotation<'_> {
     NotifyRotation(&self.parker)
@@ -139,24 +130,12 @@ impl Drop for SegmentBuffer {
       .publish(WALSegmentRotated::new(last_write_seq, segment));
   }
 }
+unsafe impl Sync for SegmentBuffer {}
 
 pub struct NotifyRotation<'a>(&'a OnceParker);
 impl<'a> Drop for NotifyRotation<'a> {
   fn drop(&mut self) {
     self.0.wake_all();
-  }
-}
-
-pub struct BatchedWrite {
-  current: AsyncTask<io::Result<()>>,
-}
-impl BatchedWrite {
-  const fn new(current: AsyncTask<io::Result<()>>) -> Self {
-    Self { current }
-  }
-
-  pub fn wait(self) -> io::Result<()> {
-    self.current.wait().unwrap()
   }
 }
 
@@ -217,12 +196,11 @@ impl LogBuffer {
     ticket: AppendTicket,
     upstream: &SegmentBuffer,
     allocator: &PageAllocator<WAL_BLOCK_SIZE>,
-  ) -> BatchedWrite {
+  ) -> AsyncTask<io::Result<()>> {
     let (f, o) = create_task();
-    let batched = BatchedWrite::new(o);
 
     let Some(mut occupied) = self.batch.compete((ticket, f)) else {
-      return batched;
+      return o;
     };
 
     loop {
@@ -247,7 +225,7 @@ impl LogBuffer {
         .segment
         .submit_write(self.pointer, static_ref, create_cb(waiting, page));
       let Some(next) = occupied.release() else {
-        return batched;
+        return o;
       };
       occupied = next;
     }
@@ -268,6 +246,7 @@ impl LogBuffer {
     self.pointer
   }
 }
+unsafe impl Sync for LogBuffer {}
 
 const fn create_cb(
   waiting: Vec<TaskFulfiller<io::Result<()>>>,

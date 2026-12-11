@@ -250,6 +250,7 @@ impl<T> Deref for PushGuard<T> {
     unsafe { self.node.as_ref().get_data() }
   }
 }
+unsafe impl<T: Send> Send for PushGuard<T> {}
 
 unsafe impl<T: Send> Send for MsQueue<T> {}
 unsafe impl<T: Send + Sync> Sync for MsQueue<T> {}

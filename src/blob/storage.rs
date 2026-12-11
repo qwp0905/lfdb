@@ -53,7 +53,7 @@ impl BlobStorage {
       append_gate: Semaphore::new(MAX_APPEND),
     }
   }
-  pub fn replay(
+  pub async fn replay(
     handles: Vec<BlobMetadata>,
     io_pool: Arc<IOPool>,
     wal: Arc<WriteAheadLog>,
@@ -75,7 +75,7 @@ impl BlobStorage {
       last_id = last_id.max(id + 1);
 
       let handle = BlobHandle::new(
-        io_pool.open_dynamic_sized(metadata.get_filename())?,
+        io_pool.open_dynamic_sized(metadata.get_filename()).await?,
         metadata,
       );
       readonly.insert(id, Arc::new(handle));
@@ -89,7 +89,7 @@ impl BlobStorage {
       if opened.contains(&filename) {
         continue;
       }
-      io_pool.truncate(&filename)?;
+      io_pool.truncate(&filename).await?;
     }
 
     Ok(Self {
@@ -114,15 +114,15 @@ impl BlobStorage {
     self.writable.rl().values().cloned().collect()
   }
 
-  pub fn truncate(&self, blob_id: BlobId) -> Result {
+  pub async fn truncate(&self, blob_id: BlobId) -> Result {
     debug!("blob {blob_id} unreachable.");
     let Some(handle) = self.readonly.wl().remove(&blob_id) else {
       return Ok(());
     };
-    handle.truncate()
+    handle.truncate().await
   }
 
-  pub fn get(&self, blob_id: BlobId) -> Option<Arc<BlobHandle>> {
+  pub async fn get(&self, blob_id: BlobId) -> Option<Arc<BlobHandle>> {
     self
       .readonly
       .rl()
@@ -131,7 +131,7 @@ impl BlobStorage {
       .or_else(|| self.writable.rl().get(&blob_id).cloned())
   }
 
-  fn try_append(
+  async fn try_append(
     &self,
     buf: AlignedBuf,
     permit: Option<Permit<'_>>,
@@ -147,11 +147,11 @@ impl BlobStorage {
       drop(permit);
       // Blob payloads are outside the WAL durability boundary. Sync the blob bytes
       // before returning a reference that may be persisted into the tree.
-      if let Err(err) = handle
-        .write(buf, offset)
-        .and_then(|_| handle.sync().wait_flatten())
-      {
+      if let Err(err) = handle.write(buf, offset).await {
         return Ok(Err(err));
+      };
+      if let Err(err) = handle.sync().await {
+        return Ok(Err(Error::IO(err)));
       }
       return Ok(Ok(BlobAppendGuard::new(
         handle.metadata().get_id(),
@@ -163,30 +163,30 @@ impl BlobStorage {
     Err(buf)
   }
 
-  pub fn append(&self, buf: Vec<u8>) -> Result<BlobAppendGuard<'_>> {
+  pub async fn append(&self, buf: Vec<u8>) -> Result<BlobAppendGuard<'_>> {
     let mut buf = AlignedBuf::from_vec(buf);
     loop {
-      match self.try_append(buf, None) {
+      match self.try_append(buf, None).await {
         Ok(result) => return result,
         Err(err) => buf = err,
       }
 
       // Only creating a segment is gated, so the reservation is retried once the
       // permit is held in case another appender has already created one.
-      let permit = Some(self.append_gate.acquire());
-      match self.try_append(buf, permit) {
+      let permit = Some(self.append_gate.acquire().await);
+      match self.try_append(buf, permit).await {
         Ok(result) => return result,
         Err(err) => buf = err,
       }
 
-      let (new, pending) = self.open_new_handle()?;
+      let (new, pending) = self.open_new_handle().await?;
 
       // The newly created blob file must be visible after a crash so replay/GC can
       // discover and account for it. Blob contents and directory namespace durability
       // are handled as separate boundaries.
-      self.io_pool.sync_dir()?;
-      pending.wait_flatten()?;
-      self.wal.append_blob_created(new.metadata().clone())?;
+      self.io_pool.sync_dir().await?;
+      pending.await.map_err(Error::IO)?;
+      self.wal.append_blob_created(new.metadata().clone()).await?;
       self
         .writable
         .wl()
@@ -194,17 +194,16 @@ impl BlobStorage {
     }
   }
 
-  fn open_new_handle(&self) -> Result<(BlobHandle, PendingIO)> {
+  async fn open_new_handle(&self) -> Result<(BlobHandle, PendingIO)> {
     let id = self.last_id.fetch_add(1, Ordering::Relaxed);
     let metadata = BlobMetadata::new(id, filename());
 
     let io = self
       .io_pool
       .open_static_sized(metadata.get_filename())
-      .wait()
-      .unwrap()
+      .await
       .map_err(Error::IO)?;
-    let pending = io.fallocate_async(0, BLOB_SIZE);
+    let pending = io.fallocate(0, BLOB_SIZE);
     Ok((BlobHandle::new(io, metadata), pending))
   }
 

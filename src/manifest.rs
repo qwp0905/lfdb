@@ -112,15 +112,15 @@ impl Manifest {
   }
 }
 
-pub fn load_manifest(io_pool: &IOPool) -> Result<Option<Manifest>> {
+pub async fn load_manifest(io_pool: &IOPool) -> Result<Option<Manifest>> {
   let filename = PathBuf::from(FILENAME);
-  if !io_pool.exists(&filename)? {
+  if !io_pool.exists(&filename).await? {
     return Ok(None);
   };
 
-  let mut file = io_pool.open_scan_io(&filename)?;
-  let len = u32::from_le_bytes(file.read_array::<4>()?) as usize;
-  let bytes = file.read_to_vec(len)?;
+  let mut file = io_pool.open_scan_io(&filename).await?;
+  let len = u32::from_le_bytes(file.read_array::<4>().await?) as usize;
+  let bytes = file.read_to_vec(len).await?;
   let mut reader = OffsetReader::new(&bytes);
   if reader
     .read_u32()
@@ -137,16 +137,16 @@ pub fn load_manifest(io_pool: &IOPool) -> Result<Option<Manifest>> {
   version.deserialize(&mut reader).map(Some)
 }
 
-pub fn save_manifest(io_pool: &IOPool, manifest: &Manifest) -> Result {
+pub async fn save_manifest(io_pool: &IOPool, manifest: &Manifest) -> Result {
   let bytes = ManifestVersion::CURRENT.serialize(manifest);
   let checksum = calc_checksum(&bytes);
 
-  let mut file = io_pool.open_append_io(Path::new(FILENAME))?;
+  let mut file = io_pool.open_append_io(Path::new(FILENAME)).await?;
 
-  file.append(&(bytes.len() as u32 + 4).to_le_bytes())?;
-  file.append(&checksum.to_le_bytes())?;
-  file.append(&bytes)?;
-  file.flush_all()?;
+  file.append(&(bytes.len() as u32 + 4).to_le_bytes()).await?;
+  file.append(&checksum.to_le_bytes()).await?;
+  file.append(&bytes).await?;
+  file.flush_all().await?;
   Ok(())
 }
 
@@ -160,12 +160,13 @@ mod tests {
 
   use super::*;
 
-  #[test]
-  fn test_save_and_load() {
+  #[tokio::test]
+  async fn test_save_and_load() {
     let dir = TempDir::new_in(".").expect("dir failed.");
     let metrics = Arc::new(MetricsRegistry::new());
     let io_pool =
       IOPool::with_backend(DefaultDiskBackend::new().unwrap(), dir.path(), metrics)
+        .await
         .unwrap();
 
     let page_size = 123;
@@ -177,9 +178,9 @@ mod tests {
     let wversion = WALFormatVersion::CURRENT;
     let manifest = Manifest::new(page_size, metadata, sversion, wversion);
 
-    save_manifest(&io_pool, &manifest).unwrap();
+    save_manifest(&io_pool, &manifest).await.unwrap();
 
-    let parsed = load_manifest(&io_pool).unwrap().unwrap();
+    let parsed = load_manifest(&io_pool).await.unwrap().unwrap();
 
     assert_eq!(parsed.page_size, page_size);
     assert_eq!(parsed.metadata_table.get_name(), name.get_ref());

@@ -1,6 +1,6 @@
 use std::{
   fs::DirEntry,
-  io::Result as IOResult,
+  io,
   path::{Path, PathBuf},
   sync::Arc,
 };
@@ -22,17 +22,16 @@ pub struct DirHandle {
   path: PathBuf,
 }
 impl DirHandle {
-  pub fn ensure(
+  pub async fn ensure(
     path: &Path,
     disk_backend: Arc<dyn DiskBackend>,
     metrics: Arc<MetricsRegistry>,
-  ) -> IOResult<Self> {
+  ) -> io::Result<Self> {
     disk_backend.ensure_dir(path)?;
     let path = path.canonicalize()?;
     let backend = disk_backend
-      .open(OpenFlags::directory(), path.to_path_buf())
-      .wait()
-      .unwrap()
+      .open(OpenFlags::directory(), &path)
+      .await
       .map(Arc::<dyn IOBackend>::from)?;
 
     Ok(Self {
@@ -48,20 +47,20 @@ impl DirHandle {
   pub fn get_path(&self) -> &Path {
     self.path.as_path()
   }
-  pub fn read(&self) -> IOResult<Vec<DirEntry>> {
+  pub fn read(&self) -> io::Result<Vec<DirEntry>> {
     let mut entries = Vec::new();
     for entry in self.disk_backend.read_dir(&self.path)? {
       entries.push(entry?);
     }
     Ok(entries)
   }
-  pub fn remove(&self, filename: &Path) -> IOResult<()> {
+  pub fn remove(&self, filename: &Path) -> AsyncTask<io::Result<()>> {
     self.disk_backend.remove_file(&self.path.join(filename))
   }
-  pub fn exists(&self, filename: &Path) -> IOResult<bool> {
+  pub fn exists(&self, filename: &Path) -> AsyncTask<io::Result<bool>> {
     self.disk_backend.exists(&self.path.join(filename))
   }
-  pub fn rename(&self, from: &Path, to: &Path) -> IOResult<()> {
+  pub fn rename(&self, from: &Path, to: &Path) -> AsyncTask<io::Result<()>> {
     self
       .disk_backend
       .rename(&self.path.join(from), &self.path.join(to))
@@ -74,23 +73,23 @@ impl DirHandle {
   ) -> AsyncTask<T>
   where
     T: Send + 'static,
-    F: FnOnce(IOResult<Box<dyn IOBackend>>) -> T + Send + 'static,
+    F: FnOnce(io::Result<Box<dyn IOBackend>>) -> T + Send + 'static,
   {
     let path = self.path.join(filename);
-    self.disk_backend.open_with(flags, path, callback)
+    self.disk_backend.open_with(flags, &path, callback)
   }
   pub fn open(
     &self,
     flags: OpenFlags,
     filename: &Path,
-  ) -> AsyncTask<IOResult<Box<dyn IOBackend>>> {
+  ) -> AsyncTask<io::Result<Box<dyn IOBackend>>> {
     let path = self.path.join(filename);
-    self.disk_backend.open(flags, path)
+    self.disk_backend.open(flags, &path)
   }
-  pub fn try_lock(&self) -> IOResult<bool> {
+  pub fn try_lock(&self) -> io::Result<bool> {
     self.scheduler.backend().try_flock()
   }
-  pub fn unlock(&self) -> IOResult<()> {
+  pub fn unlock(&self) -> io::Result<()> {
     self.scheduler.backend().unlock()
   }
   pub fn close(&self) {

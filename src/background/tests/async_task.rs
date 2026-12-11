@@ -1,48 +1,38 @@
 use std::{
+  future::Future,
+  pin::Pin,
   sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
   },
-  thread::{sleep, spawn},
-  time::Duration,
+  task::{Context, Poll, Wake, Waker},
+  thread::spawn,
 };
 
 use super::*;
 
-#[test]
-fn test_fulfill() {
-  let (tx, rx) = create_task::<usize>();
-  let v = 100;
-
-  spawn(move || {
-    sleep(Duration::from_millis(100));
-    tx.fulfill(v);
-  });
-  assert_eq!(rx.wait().expect("should be fulfilled"), v)
+struct WakeCounter(AtomicUsize);
+impl WakeCounter {
+  fn get(&self) -> usize {
+    self.0.load(Ordering::SeqCst)
+  }
+}
+impl Wake for WakeCounter {
+  fn wake(self: Arc<Self>) {
+    self.wake_by_ref();
+  }
+  fn wake_by_ref(self: &Arc<Self>) {
+    self.0.fetch_add(1, Ordering::SeqCst);
+  }
 }
 
-#[test]
-fn test_fulfill_before_wait() {
-  let (tx, rx) = create_task::<usize>();
-  tx.fulfill(42);
-  assert_eq!(rx.wait().expect("should be fulfilled"), 42);
+fn counting_waker() -> (Waker, Arc<WakeCounter>) {
+  let counter = Arc::new(WakeCounter(AtomicUsize::new(0)));
+  (Waker::from(counter.clone()), counter)
 }
 
-#[test]
-fn test_disconnected_on_fulfill_drop() {
-  let (tx, rx) = create_task::<usize>();
-  drop(tx);
-  assert!(matches!(rx.wait(), Err(WaitDisconnectedError)));
-}
-
-#[test]
-fn test_disconnected_on_fulfill_drop_async() {
-  let (tx, rx) = create_task::<usize>();
-  spawn(move || {
-    sleep(Duration::from_millis(100));
-    drop(tx);
-  });
-  assert!(matches!(rx.wait(), Err(WaitDisconnectedError)));
+fn poll<T>(task: &mut AsyncTask<T>, waker: &Waker) -> Poll<T> {
+  Pin::new(task).poll(&mut Context::from_waker(waker))
 }
 
 struct Tracked(Arc<AtomicUsize>);
@@ -53,7 +43,112 @@ impl Drop for Tracked {
 }
 
 #[test]
-fn test_no_leak_on_rx_drop_after_fulfill() {
+fn test_fulfill_before_poll_is_ready() {
+  let (tx, mut rx) = create_task::<usize>();
+  let (waker, wakes) = counting_waker();
+  tx.fulfill(42);
+  assert!(matches!(poll(&mut rx, &waker), Poll::Ready(42)));
+  assert_eq!(wakes.get(), 0);
+}
+
+#[test]
+fn test_fulfill_after_pending_wakes_and_is_ready() {
+  let (tx, mut rx) = create_task::<usize>();
+  let (waker, wakes) = counting_waker();
+  assert!(poll(&mut rx, &waker).is_pending());
+
+  tx.fulfill(7);
+  assert_eq!(wakes.get(), 1);
+  assert!(matches!(poll(&mut rx, &waker), Poll::Ready(7)));
+}
+
+#[test]
+fn test_repoll_with_same_waker_is_woken() {
+  let (tx, mut rx) = create_task::<usize>();
+  let (waker, wakes) = counting_waker();
+  assert!(poll(&mut rx, &waker).is_pending());
+  assert!(poll(&mut rx, &waker).is_pending());
+
+  tx.fulfill(1);
+  assert_eq!(wakes.get(), 1);
+  assert!(matches!(poll(&mut rx, &waker), Poll::Ready(1)));
+}
+
+#[test]
+fn test_fulfill_wakes_latest_waker() {
+  let (tx, mut rx) = create_task::<usize>();
+  let (first, _) = counting_waker();
+  let (latest, wakes) = counting_waker();
+  assert!(poll(&mut rx, &first).is_pending());
+  assert!(poll(&mut rx, &latest).is_pending());
+
+  tx.fulfill(3);
+  assert_eq!(wakes.get(), 1);
+  assert!(matches!(poll(&mut rx, &latest), Poll::Ready(3)));
+}
+
+#[test]
+fn test_fulfill_from_other_thread_wakes() {
+  let (tx, mut rx) = create_task::<usize>();
+  let (waker, wakes) = counting_waker();
+  assert!(poll(&mut rx, &waker).is_pending());
+
+  spawn(move || tx.fulfill(5)).join().unwrap();
+  assert_eq!(wakes.get(), 1);
+  assert!(matches!(poll(&mut rx, &waker), Poll::Ready(5)));
+}
+
+#[test]
+#[should_panic(expected = "sender disconnected")]
+fn test_dropped_fulfiller_panics_on_poll() {
+  let (tx, mut rx) = create_task::<usize>();
+  let (waker, _) = counting_waker();
+  drop(tx);
+  let _ = poll(&mut rx, &waker);
+}
+
+#[test]
+#[should_panic(expected = "sender disconnected")]
+fn test_dropped_fulfiller_wakes_pending_receiver() {
+  let (tx, mut rx) = create_task::<usize>();
+  let (waker, wakes) = counting_waker();
+  assert!(poll(&mut rx, &waker).is_pending());
+
+  drop(tx);
+  assert_eq!(wakes.get(), 1);
+  let _ = poll(&mut rx, &waker);
+}
+
+#[test]
+#[should_panic(expected = "sender disconnected")]
+fn test_panicking_function_disconnects_receiver() {
+  let (tx, mut rx) = create_task_with(|_: ()| -> usize { panic!("function failed") });
+  let (waker, wakes) = counting_waker();
+  assert!(poll(&mut rx, &waker).is_pending());
+
+  assert!(spawn(move || tx.fulfill(())).join().is_err());
+  assert_eq!(wakes.get(), 1);
+  let _ = poll(&mut rx, &waker);
+}
+
+#[test]
+fn test_received_value_is_dropped_once() {
+  let dropped = Arc::new(AtomicUsize::new(0));
+  let (tx, mut rx) = create_task::<Tracked>();
+  let (waker, _) = counting_waker();
+  tx.fulfill(Tracked(dropped.clone()));
+
+  let Poll::Ready(value) = poll(&mut rx, &waker) else {
+    panic!("should be ready after fulfill");
+  };
+  drop(rx);
+  assert_eq!(dropped.load(Ordering::SeqCst), 0);
+  drop(value);
+  assert_eq!(dropped.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn test_value_is_dropped_once_when_receiver_drops_after_fulfill() {
   let dropped = Arc::new(AtomicUsize::new(0));
   let (tx, rx) = create_task::<Tracked>();
   tx.fulfill(Tracked(dropped.clone()));
@@ -62,17 +157,7 @@ fn test_no_leak_on_rx_drop_after_fulfill() {
 }
 
 #[test]
-fn test_no_leak_on_fulfill_then_wait() {
-  let dropped = Arc::new(AtomicUsize::new(0));
-  let (tx, rx) = create_task::<Tracked>();
-  tx.fulfill(Tracked(dropped.clone()));
-  let value = rx.wait().expect("should be fulfilled");
-  drop(value);
-  assert_eq!(dropped.load(Ordering::SeqCst), 1);
-}
-
-#[test]
-fn test_no_leak_on_fulfill_after_rx_drop() {
+fn test_value_is_dropped_once_when_fulfilled_after_receiver_drop() {
   let dropped = Arc::new(AtomicUsize::new(0));
   let (tx, rx) = create_task::<Tracked>();
   drop(rx);
@@ -82,13 +167,17 @@ fn test_no_leak_on_fulfill_after_rx_drop() {
 
 #[test]
 fn test_function_transforms_input() {
-  let (tx, rx) = create_task_with(|v: usize| v.to_string());
+  let (tx, mut rx) = create_task_with(|v: usize| v.to_string());
+  let (waker, _) = counting_waker();
   tx.fulfill(7);
-  assert_eq!(rx.wait().expect("should be fulfilled"), "7");
+  let Poll::Ready(value) = poll(&mut rx, &waker) else {
+    panic!("should be ready after fulfill");
+  };
+  assert_eq!(value, "7");
 }
 
 #[test]
-fn test_function_runs_after_rx_drop() {
+fn test_function_runs_after_receiver_drop() {
   let called = Arc::new(AtomicUsize::new(0));
   let (tx, rx) = {
     let called = called.clone();
@@ -114,44 +203,23 @@ fn test_unfulfilled_function_is_dropped_without_running() {
     })
   };
   drop(tx);
-  assert!(matches!(rx.wait(), Err(WaitDisconnectedError)));
+  drop(rx);
   assert_eq!(called.load(Ordering::SeqCst), 0);
   assert_eq!(dropped.load(Ordering::SeqCst), 1);
 }
 
 #[test]
-fn test_try_wait_returns_task_until_fulfilled() {
+fn test_raw_round_trip_keeps_pair() {
   let (tx, rx) = create_task::<usize>();
-  let Err(TryWaitError::Empty(rx)) = rx.try_wait() else {
-    panic!("should be empty before fulfill");
-  };
-  tx.fulfill(9);
-  assert!(matches!(rx.try_wait(), Ok(9)));
-}
+  let tx = TaskFulfiller::into_raw(tx);
+  let rx = AsyncTask::into_raw(rx);
 
-#[test]
-fn test_try_wait_reports_disconnect() {
-  let (tx, rx) = create_task::<usize>();
-  drop(tx);
-  assert!(matches!(rx.try_wait(), Err(TryWaitError::Disconnected)));
-}
+  let tx = unsafe { TaskFulfiller::<usize>::from_raw(tx) };
+  let mut rx = unsafe { AsyncTask::<usize>::from_raw(rx) };
+  let (waker, wakes) = counting_waker();
+  assert!(poll(&mut rx, &waker).is_pending());
 
-#[test]
-fn test_try_park_reports_pending_until_finished() {
-  let (tx, rx) = create_task::<usize>();
-  assert!(rx.try_park());
-  tx.fulfill(1);
-  assert!(!rx.try_park());
-
-  let (tx, rx) = create_task::<usize>();
-  drop(tx);
-  assert!(!rx.try_park());
-}
-
-#[test]
-fn test_panicking_function_disconnects_receiver() {
-  let (tx, rx) = create_task_with(|_: ()| -> usize { panic!("function failed") });
-  let sender = spawn(move || tx.fulfill(()));
-  assert!(sender.join().is_err());
-  assert!(matches!(rx.wait(), Err(WaitDisconnectedError)));
+  tx.fulfill(11);
+  assert_eq!(wakes.get(), 1);
+  assert!(matches!(poll(&mut rx, &waker), Poll::Ready(11)));
 }

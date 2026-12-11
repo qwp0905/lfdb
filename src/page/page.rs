@@ -29,9 +29,6 @@ impl<'a, const N: usize> Page<'a, N> {
   pub const unsafe fn new(ptr: *const u8) -> Self {
     Self(ptr, PhantomData)
   }
-  pub const fn as_ptr(&self) -> *const u8 {
-    self.0
-  }
   /**
    * # Safety
    * No other access may overlap the written range while it is written.
@@ -72,15 +69,15 @@ impl<'a, const N: usize> PageMut<'a, N> {
   pub const unsafe fn new(ptr: *mut u8) -> Self {
     Self(ptr, PhantomData)
   }
-  pub const fn as_ptr(&self) -> *mut u8 {
-    self.0
-  }
   pub const fn copy_from(&'a mut self, data: &[u8], offset: usize) {
     let len = data.len();
     self.range_mut(offset..(offset + len)).copy_from_slice(data);
   }
   pub const fn into_mut_slice(self) -> &'a mut [u8] {
     unsafe { from_raw_parts_mut(self.0, N) }
+  }
+  pub const unsafe fn into_static(self) -> PageMut<'static, N> {
+    unsafe { transmute::<Self, PageMut<'static, N>>(self) }
   }
   pub const fn range(&'a self, range: Range<usize>) -> &'a [u8] {
     unsafe { from_raw_parts(self.0.add(range.start), range.end - range.start) }

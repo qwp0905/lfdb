@@ -31,7 +31,7 @@ fn retry_with<T>(mut f: impl FnMut() -> Result<T>) -> Result<T> {
   }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "linux")))]
 pub fn pread(file: &File, buf: &mut [u8], offset: u64) -> Result<usize> {
   retry_with(|| file.read_at(buf, offset))
 }

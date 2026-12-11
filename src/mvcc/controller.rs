@@ -192,7 +192,7 @@ impl VersionController {
     self.aborted.contains(tx_id)
   }
 
-  pub fn resolve_conflict(&self, owner: TxId, current: TxId) -> ResolvedConflict {
+  pub async fn resolve_conflict(&self, owner: TxId, current: TxId) -> ResolvedConflict {
     if !self.active.is_active(&owner) {
       return ResolvedConflict::Closed;
     };
@@ -206,7 +206,7 @@ impl VersionController {
       .get_or_insert_with(owner, Default::default)
       .clone();
     if self.active.is_active(&owner) {
-      parker.park();
+      parker.park().await;
     } else if let Some(parker) = self.conflicted.l().remove(&owner) {
       parker.wake_all();
     };

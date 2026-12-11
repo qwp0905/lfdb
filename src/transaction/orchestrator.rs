@@ -55,24 +55,24 @@ impl TxOrchestrator {
   }
 
   #[inline]
-  pub fn fetch(
+  pub async fn fetch(
     &self,
     pointer: Pointer,
     handle: &TableHandleRef,
   ) -> Result<CachedSlot<'_>> {
-    self.block_cache.read(pointer, handle)
+    self.block_cache.read(pointer, handle).await
   }
   #[inline]
-  pub fn alloc(
+  pub async fn alloc(
     &self,
     pointer: Pointer,
     handle: &TableHandleRef,
   ) -> Result<WritableSlot<'_>> {
-    self.block_cache.alloc(pointer, handle)
+    self.block_cache.alloc(pointer, handle).await
   }
 
   #[inline]
-  pub fn serialize_and_log<T>(
+  pub async fn serialize_and_log<T>(
     &self,
     tx_id: TxId,
     table_id: TableId,
@@ -86,6 +86,7 @@ impl TxOrchestrator {
     self
       .recorder
       .serialize_and_log(tx_id, table_id, current_version, slot, data)
+      .await
   }
 
   #[inline]
@@ -95,8 +96,8 @@ impl TxOrchestrator {
   }
 
   #[inline]
-  pub fn commit_tx(&self, tx_id: TxId) -> Result<DurabilityGuard<'_>> {
-    self.wal.commit_and_flush(tx_id)
+  pub async fn commit_tx(&self, tx_id: TxId) -> Result<DurabilityGuard<'_>> {
+    self.wal.commit_and_flush(tx_id).await
   }
 
   #[inline]
@@ -113,8 +114,8 @@ impl TxOrchestrator {
     self.tables.insert(table);
   }
   #[inline]
-  pub fn open_table(&self, table_meta: &TableMetadata) -> Result<TableHandleRef> {
-    self.tables.create_handle(table_meta)
+  pub async fn open_table(&self, table_meta: &TableMetadata) -> Result<TableHandleRef> {
+    self.tables.create_handle(table_meta).await
   }
   #[inline]
   pub fn create_table_metadata(&self, name: TableNameRef) -> TableMetadata {
@@ -126,15 +127,18 @@ impl TxOrchestrator {
     self.tables.meta_table()
   }
 
-  pub fn resolve_conflict(&self, owner: TxId, current: TxId) -> ResolvedConflict {
-    self.version_controller.resolve_conflict(owner, current)
+  pub async fn resolve_conflict(&self, owner: TxId, current: TxId) -> ResolvedConflict {
+    self
+      .version_controller
+      .resolve_conflict(owner, current)
+      .await
   }
 
-  pub fn get_blob_handle(&self, blob_id: BlobId) -> Option<Arc<BlobHandle>> {
-    self.blob.get(blob_id)
+  pub async fn get_blob_handle(&self, blob_id: BlobId) -> Option<Arc<BlobHandle>> {
+    self.blob.get(blob_id).await
   }
-  pub fn write_blob(&self, data: Vec<u8>) -> Result<BlobAppendGuard<'_>> {
-    self.blob.append(data)
+  pub async fn write_blob(&self, data: Vec<u8>) -> Result<BlobAppendGuard<'_>> {
+    self.blob.append(data).await
   }
 
   /**
@@ -144,11 +148,11 @@ impl TxOrchestrator {
    * work. Lower-level storage components are then closed after their users have
    * finished.
    */
-  pub fn close(&self) {
+  pub async fn close(&self) {
     self.event_loop.close();
     info!("event loop closed");
 
-    self.wal.close();
+    self.wal.close().await;
     info!("wal closed.");
 
     self.io_pool.close();

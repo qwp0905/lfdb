@@ -29,12 +29,12 @@ impl BufferedRecord {
     }
   }
 
-  fn find<Policy: ReadonlyPolicy>(
+  async fn find<Policy: ReadonlyPolicy>(
     policy: Policy,
     ptr: Pointer,
     table: &TableHandleRef,
   ) -> Result<Option<Option<Self>>> {
-    let Some((slot, record)) = find_record_in_entry(&policy, ptr, table)? else {
+    let Some((slot, record)) = find_record_in_entry(&policy, ptr, table).await? else {
       return Ok(None);
     };
     Ok(Some(Self::from(&slot, record)))
@@ -71,14 +71,14 @@ impl<Policy: ReadonlyPolicy> BTreeIterCore<Policy> {
     }
   }
 
-  fn get_root(&self) -> Result<Pointer> {
-    Ok(read_header(&self.policy, &self.table)?.get_root())
+  async fn get_root(&self) -> Result<Pointer> {
+    Ok(read_header(&self.policy, &self.table).await?.get_root())
   }
 
-  fn descend(&self, start: &Bound<StaticKey>) -> Result<Pointer> {
-    let mut ptr = self.get_root()?;
+  async fn descend(&self, start: &Bound<StaticKey>) -> Result<Pointer> {
+    let mut ptr = self.get_root().await?;
     loop {
-      let slot = self.policy.fetch_slot(ptr, &self.table)?.for_read();
+      let slot = self.policy.fetch_slot(ptr, &self.table).await?.for_read();
       let BTreeNodeView::Internal(node) = slot.as_page().view::<BTreeNodeView>()? else {
         return Ok(ptr);
       };
@@ -89,14 +89,14 @@ impl<Policy: ReadonlyPolicy> BTreeIterCore<Policy> {
     }
   }
 
-  fn read_leaf(
+  async fn read_leaf(
     &self,
     ptr: Pointer,
     start: &Bound<StaticKey>,
     end: &Bound<StaticKey>,
     buffered: &mut VecDeque<BufferedEntry>,
   ) -> Result<Option<Pointer>> {
-    let slot = self.policy.fetch_slot(ptr, &self.table)?.for_read();
+    let slot = self.policy.fetch_slot(ptr, &self.table).await?.for_read();
     let node = slot.as_page().view::<BTreeNodeView>()?.into_leaf()?;
 
     let mut iter = node.range_entries(start, end);
@@ -110,7 +110,7 @@ impl<Policy: ReadonlyPolicy> BTreeIterCore<Policy> {
       }
 
       let Some(p) = e.next else { continue };
-      if let Some(record) = BufferedRecord::find(&self.policy, p, &self.table)? {
+      if let Some(record) = BufferedRecord::find(&self.policy, p, &self.table).await? {
         buffered.push_back((slot.create_ref(e.range), record));
       };
     }
@@ -118,7 +118,7 @@ impl<Policy: ReadonlyPolicy> BTreeIterCore<Policy> {
     Ok(node.get_next().filter(|_| iter.is_completed()))
   }
 
-  fn read_leaf_rev(
+  async fn read_leaf_rev(
     &self,
     start: &Bound<StaticKey>,
     end: &Bound<StaticKey>,
@@ -141,11 +141,11 @@ impl<Policy: ReadonlyPolicy> BTreeIterCore<Policy> {
         .view::<BTreeNodeView>()?
         .into_internal()?;
       let ptr = node.nth_child(frame.pos)?;
-      return self.descend_rev(ptr, start, end, scan).map(Some);
+      return self.descend_rev(ptr, start, end, scan).await.map(Some);
     }
   }
 
-  fn descend_rev(
+  async fn descend_rev(
     &self,
     mut ptr: Pointer,
     start: &Bound<StaticKey>,
@@ -154,7 +154,7 @@ impl<Policy: ReadonlyPolicy> BTreeIterCore<Policy> {
   ) -> Result<StaticKey> {
     let mut upper = None;
     loop {
-      let slot = self.policy.fetch_slot(ptr, &self.table)?.for_read();
+      let slot = self.policy.fetch_slot(ptr, &self.table).await?.for_read();
       match slot.as_page().view::<BTreeNodeView>()? {
         BTreeNodeView::Internal(node) => {
           let (pos, p) = match end {
@@ -199,7 +199,9 @@ impl<Policy: ReadonlyPolicy> BTreeIterCore<Policy> {
             }
 
             let Some(p) = e.next else { continue };
-            if let Some(found) = BufferedRecord::find(&self.policy, p, &self.table)? {
+            if let Some(found) =
+              BufferedRecord::find(&self.policy, p, &self.table).await?
+            {
               scan.buffered.push((slot.create_ref(e.range), found));
             };
           }
@@ -249,9 +251,9 @@ impl<Policy: ReadonlyPolicy> Snapshotter<Policy> {
    * scan-cost overhead, and removing them is one of the reasons this snapshot path
    * exists.
    */
-  pub fn next_snapshot(&mut self) -> Result<Option<KVSnapshot>> {
+  pub async fn next_snapshot(&mut self) -> Result<Option<KVSnapshot>> {
     loop {
-      let Some((key, found)) = self.0.next_record()? else {
+      let Some((key, found)) = self.0.next_record().await? else {
         return Ok(None);
       };
       let Some(record) = found else {
@@ -332,8 +334,8 @@ where
     }
   }
 
-  fn next_record(&mut self) -> Result<Option<BufferedEntry>> {
-    let err = match self.next_record_internal() {
+  async fn next_record(&mut self) -> Result<Option<BufferedEntry>> {
+    let err = match self.next_record_internal().await {
       Ok(record) => return Ok(record),
       Err(err) => err,
     };
@@ -341,20 +343,21 @@ where
     Err(err)
   }
 
-  fn next_record_internal(&mut self) -> Result<Option<BufferedEntry>> {
+  async fn next_record_internal(&mut self) -> Result<Option<BufferedEntry>> {
     loop {
       match &mut self.state {
         IterState::Poisoned => return Err(Error::IteratorPoisoned),
         IterState::Done => return Ok(None),
         IterState::Pending => {
-          let leaf = self.core.descend(&self.start)?;
+          let leaf = self.core.descend(&self.start).await?;
           self.state = IterState::Seeking { leaf };
         }
         IterState::Seeking { leaf } => {
           let mut buffered = VecDeque::new();
           let next = self
             .core
-            .read_leaf(*leaf, &self.start, &self.end, &mut buffered)?;
+            .read_leaf(*leaf, &self.start, &self.end, &mut buffered)
+            .await?;
           match (buffered.is_empty(), next) {
             (false, next) => self.state = IterState::Scanning { buffered, next },
             (true, Some(next)) => *leaf = next,
@@ -372,14 +375,15 @@ where
 
           *next = self
             .core
-            .read_leaf(ptr, &Bound::Unbounded, &self.end, buffered)?;
+            .read_leaf(ptr, &Bound::Unbounded, &self.end, buffered)
+            .await?;
         }
       }
     }
   }
 
-  fn next_kv(&mut self) -> Result<Option<(VecRef, ScannedItem)>> {
-    let Some((key, found)) = self.next_record()? else {
+  async fn next_kv(&mut self) -> Result<Option<(VecRef, ScannedItem)>> {
+    let Some((key, found)) = self.next_record().await? else {
       return Ok(None);
     };
     let Some(record) = found else {
@@ -390,15 +394,15 @@ where
       SnapshotValue::Blob(id, offset, len) => Ok(Some((
         key,
         ScannedItem::Present(VecRef::copied(
-          self.core.policy.read_blob(id, offset, len)?,
+          self.core.policy.read_blob(id, offset, len).await?,
         )),
       ))),
     }
   }
 }
-impl<Policy: ReadonlyPolicy> MergeSortable for BTreeIter<Policy> {
-  fn try_next(&mut self) -> Result<Option<(VecRef, ScannedItem)>> {
-    self.next_kv()
+impl<Policy: ReadonlyPolicy + Send + Sync> MergeSortable for BTreeIter<Policy> {
+  async fn try_next(&mut self) -> Result<Option<(VecRef, ScannedItem)>> {
+    self.next_kv().await
   }
 }
 
@@ -466,8 +470,8 @@ impl<Policy: ReadonlyPolicy> BTreeRevIter<Policy> {
     }
   }
 
-  fn next_record(&mut self) -> Result<Option<BufferedEntry>> {
-    let err = match self.next_record_internal() {
+  async fn next_record(&mut self) -> Result<Option<BufferedEntry>> {
+    let err = match self.next_record_internal().await {
       Ok(record) => return Ok(record),
       Err(err) => err,
     };
@@ -475,15 +479,18 @@ impl<Policy: ReadonlyPolicy> BTreeRevIter<Policy> {
     Err(err)
   }
 
-  fn next_record_internal(&mut self) -> Result<Option<BufferedEntry>> {
+  async fn next_record_internal(&mut self) -> Result<Option<BufferedEntry>> {
     loop {
       match &mut self.state {
         RevIterState::Poisoned => return Err(Error::IteratorPoisoned),
         RevIterState::Done => return Ok(None),
         RevIterState::Pending { end } => {
-          let root = self.core.get_root()?;
+          let root = self.core.get_root().await?;
           let mut scan = RevIterScanState::new();
-          let upper = self.core.descend_rev(root, &self.start, end, &mut scan)?;
+          let upper = self
+            .core
+            .descend_rev(root, &self.start, end, &mut scan)
+            .await?;
           self.state = RevIterState::Scanning {
             scan,
             end: Bound::Excluded(upper),
@@ -494,7 +501,7 @@ impl<Policy: ReadonlyPolicy> BTreeRevIter<Policy> {
             return Ok(Some(entry));
           }
 
-          let Some(upper) = self.core.read_leaf_rev(&self.start, end, scan)? else {
+          let Some(upper) = self.core.read_leaf_rev(&self.start, end, scan).await? else {
             self.state = RevIterState::Done;
             return Ok(None);
           };
@@ -504,8 +511,8 @@ impl<Policy: ReadonlyPolicy> BTreeRevIter<Policy> {
     }
   }
 
-  fn next_kv(&mut self) -> Result<Option<(VecRef, ScannedItem)>> {
-    let Some((key, found)) = self.next_record()? else {
+  async fn next_kv(&mut self) -> Result<Option<(VecRef, ScannedItem)>> {
+    let Some((key, found)) = self.next_record().await? else {
       return Ok(None);
     };
     let Some(record) = found else {
@@ -516,14 +523,14 @@ impl<Policy: ReadonlyPolicy> BTreeRevIter<Policy> {
       SnapshotValue::Blob(id, offset, len) => Ok(Some((
         key,
         ScannedItem::Present(VecRef::copied(
-          self.core.policy.read_blob(id, offset, len)?,
+          self.core.policy.read_blob(id, offset, len).await?,
         )),
       ))),
     }
   }
 }
-impl<Policy: ReadonlyPolicy> MergeSortable for BTreeRevIter<Policy> {
-  fn try_next(&mut self) -> Result<Option<(VecRef, ScannedItem)>> {
-    self.next_kv()
+impl<Policy: ReadonlyPolicy + Send + Sync> MergeSortable for BTreeRevIter<Policy> {
+  async fn try_next(&mut self) -> Result<Option<(VecRef, ScannedItem)>> {
+    self.next_kv().await
   }
 }

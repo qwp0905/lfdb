@@ -15,21 +15,21 @@ pub type FsyncResult = PendingIO;
 
 pub struct PendingSegment(AsyncTask<io::Result<PendingOperations>>);
 impl PendingSegment {
-  pub fn resolve(
+  pub async fn resolve(
     self,
   ) -> std::result::Result<WALSegment, (io::Error, Option<WALSegment>)> {
-    let joined = match self.0.wait().unwrap() {
+    let joined = match self.0.await {
       Ok(joined) => joined,
       Err(err) => return Err((err, None)),
     };
-    let (pending, segment) = match joined.fallocate.wait() {
+    let (pending, segment) = match joined.fallocate.await {
       Ok((pending, handle)) => (pending, WALSegment { handle }),
       Err((err, handle)) => return Err((err, Some(WALSegment { handle }))),
     };
-    if let Err(err) = pending.wait() {
+    if let Err(err) = pending.await {
       return Err((err, Some(segment)));
     }
-    if let Err(err) = joined.sync_dir.wait() {
+    if let Err(err) = joined.sync_dir.await {
       return Err((err, Some(segment)));
     }
     Ok(segment)
@@ -69,10 +69,10 @@ impl WALSegment {
     let file_len = max_len << Self::SHIFT;
     let task = pool.open_static_sized_with(&filename, move |result| {
       let handle = result?;
-      let sync_dir = handle.sync_dir_async();
+      let sync_dir = handle.sync_dir();
       let fallocate =
         handle.fallocate_then(0, file_len, move |result, handle| match result {
-          Ok(_) => Ok((handle.fsync_async(), handle)),
+          Ok(_) => Ok((handle.fsync(), handle)),
           Err(err) => Err((err, handle)),
         });
       Ok(PendingOperations {
@@ -95,26 +95,26 @@ impl WALSegment {
   {
     self
       .handle
-      .write_async_with(page.as_slice(), pointer << Self::SHIFT, callback)
+      .write_with(page.as_slice(), pointer << Self::SHIFT, callback)
   }
 
   /**
    * Repurposes this segment for a new generation by renaming it in place.
    * Much faster than creating a new file — avoids the fallocate + metadata sync cost.
    */
-  pub fn reuse(&self) -> Result {
+  pub async fn reuse(&self) -> Result {
     let new_path = PathBuf::from(uuid_simple()).with_extension(FILE_EXT);
-    self.handle.rename(new_path).map_err(Error::IO)
+    self.handle.rename(new_path).await.map_err(Error::IO)
   }
 
   #[inline]
   pub fn fsync(&self) -> FsyncResult {
-    self.handle.fdatasync_async()
+    self.handle.fdatasync()
   }
 
   #[inline]
-  pub fn truncate(self) -> Result {
-    self.handle.truncate().map_err(Error::IO)?;
+  pub async fn truncate(self) -> Result {
+    self.handle.truncate().await.map_err(Error::IO)?;
     Ok(())
   }
 }

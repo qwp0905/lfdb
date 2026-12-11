@@ -3,12 +3,15 @@ use std::{
     atomic::{AtomicBool, Ordering},
     Arc,
   },
-  thread::{park_timeout, Builder},
+  thread::Builder,
   time::{Duration, Instant},
 };
 
 use crate::{
-  background::{EventBus, EventRouter, ThreadSlot, UnwindSpawner},
+  background::{
+    block_on, block_on_with, join, EventBus, EventRouter, ThreadSlot, ThreadWaker,
+    UnwindSpawner,
+  },
   utils::{error, info},
   Result,
 };
@@ -65,8 +68,9 @@ const fn create_event_loop(
   closed: Arc<AtomicBool>,
 ) -> impl FnOnce() -> Result {
   move || {
-    let mut event_router = EventRouter::new(event_bus);
+    let mut event_router = EventRouter::new(&event_bus);
     let mut last = Instant::now();
+    let waker = ThreadWaker::init();
 
     while !closed.load(Ordering::Relaxed) {
       unsafe { event_router.run_tick() };
@@ -75,25 +79,35 @@ const fn create_event_loop(
       if now - last >= TICK_SIZE {
         last = now;
 
-        unsafe { checkpoint.run_tick() };
-        unsafe { garbage_collector.run_tick() };
-        unsafe { compactor.run_tick() };
+        let ticks = unsafe {
+          join!(
+            checkpoint.run_tick(),
+            garbage_collector.run_tick(),
+            compactor.run_tick()
+          )
+        };
+        block_on_with(ticks, &waker);
       }
 
       if closed.load(Ordering::Relaxed) {
         break;
       }
-      if let Some(dur) = (last + TICK_SIZE).checked_duration_since(Instant::now()) {
-        park_timeout(dur);
+      let Some(dur) = (last + TICK_SIZE).checked_duration_since(Instant::now()) else {
+        continue;
+      };
+      event_router.register_waker(&waker);
+      if event_router.has_events() {
+        continue;
       }
+      ThreadWaker::park_timeout(dur);
     }
 
     info!("event loop started to close.");
-    compactor.close()?;
+    block_on(compactor.close())?;
     info!("compactor closed.");
     garbage_collector.close();
     info!("gc closed.");
-    checkpoint.close()?;
+    block_on(checkpoint.close())?;
     info!("checkpoint closed.");
     Ok(())
   }

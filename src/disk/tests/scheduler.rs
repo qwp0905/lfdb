@@ -1,11 +1,11 @@
 use std::{
   collections::VecDeque,
-  fs::Metadata,
   io::{Error, ErrorKind},
-  sync::{mpsc, Mutex},
-  thread,
+  sync::Mutex,
   time::Duration,
 };
+
+use tokio::time::timeout;
 
 use super::*;
 use crate::disk::IOTask;
@@ -36,12 +36,6 @@ impl HeldBackend {
 impl IOBackend for HeldBackend {
   fn submit(&self, task: IOTask) {
     self.0.lock().unwrap().push_back(task);
-  }
-  fn pread(&self, _: &mut [u8], _: u64) -> Result<usize> {
-    unreachable!()
-  }
-  fn metadata(&self) -> Result<Metadata> {
-    unreachable!()
   }
   fn try_flock(&self) -> Result<bool> {
     unreachable!()
@@ -74,7 +68,7 @@ impl Fixture {
     let pin = self.scheduler.try_pin_owned().unwrap();
     self
       .scheduler
-      .publish_write(data, offset, pin, &self.metrics)
+      .publish_write_with(data, offset, pin, &self.metrics, |result| result)
   }
 
   fn sync(&self) -> AsyncTask<Result<()>> {
@@ -124,16 +118,14 @@ fn complete_allocation(task: IOTask, result: Result<()>) {
  * A request that is never fulfilled would block the wait forever, so the wait
  * is bounded to report a failure instead of hanging.
  */
-fn result(done: AsyncTask<Result<()>>) -> Result<()> {
-  let (tx, rx) = mpsc::channel();
-  thread::spawn(move || {
-    let _ = tx.send(done.wait().unwrap());
-  });
-  rx.recv_timeout(TIMEOUT).expect("request was not fulfilled")
+async fn result(done: AsyncTask<Result<()>>) -> Result<()> {
+  timeout(TIMEOUT, done)
+    .await
+    .expect("request was not fulfilled")
 }
 
-#[test]
-fn test_write_callback_receives_backend_result() {
+#[tokio::test]
+async fn test_write_callback_receives_backend_result() {
   let f = Fixture::new(None);
   let publish = |offset: u64| {
     let pin = f.scheduler.try_pin_owned().unwrap();
@@ -148,15 +140,15 @@ fn test_write_callback_receives_backend_result() {
 
   let succeeded = publish(0);
   complete_write(f.backend.take(), Ok(BLOCK));
-  assert_eq!(succeeded.wait().unwrap(), Ok(()));
+  assert_eq!(succeeded.await, Ok(()));
 
   let failed = publish(BLOCK as u64);
   complete_write(f.backend.take(), Err(Error::from(ErrorKind::Other)));
-  assert_eq!(failed.wait().unwrap(), Err(ErrorKind::Other));
+  assert_eq!(failed.await, Err(ErrorKind::Other));
 }
 
-#[test]
-fn test_scheduler_merges_adjacent_writes() {
+#[tokio::test]
+async fn test_scheduler_merges_adjacent_writes() {
   let f = Fixture::new(None);
   let first = f.write(0, block(0));
   let held = f.backend.take();
@@ -181,12 +173,14 @@ fn test_scheduler_merges_adjacent_writes() {
 
   complete_write(merged, Ok(2 * BLOCK));
   complete_write(separate, Ok(BLOCK));
-  assert!(result(first).is_ok());
-  waiting.into_iter().for_each(|w| assert!(result(w).is_ok()));
+  assert!(result(first).await.is_ok());
+  for w in waiting {
+    assert!(result(w).await.is_ok());
+  }
 }
 
-#[test]
-fn test_scheduler_deduplicates_same_block() {
+#[tokio::test]
+async fn test_scheduler_deduplicates_same_block() {
   let f = Fixture::new(None);
   let first = f.write(0, block(0));
   let held = f.backend.take();
@@ -200,12 +194,14 @@ fn test_scheduler_deduplicates_same_block() {
   assert!(f.backend.is_idle());
 
   complete_write(task, Ok(BLOCK));
-  assert!(result(first).is_ok());
-  waiting.into_iter().for_each(|w| assert!(result(w).is_ok()));
+  assert!(result(first).await.is_ok());
+  for w in waiting {
+    assert!(result(w).await.is_ok());
+  }
 }
 
-#[test]
-fn test_scheduler_allocates_before_first_write() {
+#[tokio::test]
+async fn test_scheduler_allocates_before_first_write() {
   let f = Fixture::new(Some(0));
   let first = f.write(0, block(0));
 
@@ -224,13 +220,13 @@ fn test_scheduler_allocates_before_first_write() {
   let write = f.backend.take();
   assert_eq!(written(&write).0, 0);
   complete_write(write, Ok(BLOCK));
-  assert!(result(first).is_ok());
+  assert!(result(first).await.is_ok());
 
   let inside = f.write(BLOCK as u64, block(1));
   let write = f.backend.take();
   assert_eq!(written(&write).0, BLOCK as u64);
   complete_write(write, Ok(BLOCK));
-  assert!(result(inside).is_ok());
+  assert!(result(inside).await.is_ok());
 
   let _beyond = f.write(EXTENT, block(2));
   assert!(matches!(
@@ -243,14 +239,17 @@ fn test_scheduler_allocates_before_first_write() {
   ));
 }
 
-#[test]
-fn test_scheduler_fallocate_failure() {
+#[tokio::test]
+async fn test_scheduler_fallocate_failure() {
   let f = Fixture::new(Some(0));
   let first = f.write(0, block(0));
 
   complete_allocation(f.backend.take(), Err(Error::from(ErrorKind::StorageFull)));
   assert!(f.backend.is_idle());
-  assert_eq!(result(first).unwrap_err().kind(), ErrorKind::StorageFull);
+  assert_eq!(
+    result(first).await.unwrap_err().kind(),
+    ErrorKind::StorageFull
+  );
 
   let _retry = f.write(0, block(1));
   assert!(matches!(
@@ -263,8 +262,8 @@ fn test_scheduler_fallocate_failure() {
   ));
 }
 
-#[test]
-fn test_scheduler_retries_short_write() {
+#[tokio::test]
+async fn test_scheduler_retries_short_write() {
   let f = Fixture::new(None);
   let data = block(0);
   let done = f.write(0, data);
@@ -274,12 +273,12 @@ fn test_scheduler_retries_short_write() {
   assert_eq!(written(&retried), (0, vec![data.as_ptr()]));
   complete_write(retried, Ok(BLOCK));
 
-  assert!(result(done).is_ok());
+  assert!(result(done).await.is_ok());
   assert!(f.backend.is_idle());
 }
 
-#[test]
-fn test_scheduler_gives_up_short_write() {
+#[tokio::test]
+async fn test_scheduler_gives_up_short_write() {
   let f = Fixture::new(None);
   let done = f.write(0, block(0));
 
@@ -288,11 +287,11 @@ fn test_scheduler_gives_up_short_write() {
   }
 
   assert!(f.backend.is_idle());
-  assert_eq!(result(done).unwrap_err().kind(), ErrorKind::WriteZero);
+  assert_eq!(result(done).await.unwrap_err().kind(), ErrorKind::WriteZero);
 }
 
-#[test]
-fn test_scheduler_merges_syncs() {
+#[tokio::test]
+async fn test_scheduler_merges_syncs() {
   let f = Fixture::new(None);
   let first = f.sync();
   let held = f.backend.take();
@@ -305,42 +304,47 @@ fn test_scheduler_merges_syncs() {
   assert!(f.backend.is_idle());
 
   complete_sync(merged, Err(Error::from(ErrorKind::Other)));
-  assert!(result(first).is_ok());
-  waiting
-    .into_iter()
-    .for_each(|w| assert_eq!(result(w).unwrap_err().kind(), ErrorKind::Other));
+  assert!(result(first).await.is_ok());
+  for w in waiting {
+    assert_eq!(result(w).await.unwrap_err().kind(), ErrorKind::Other);
+  }
 }
 
-#[test]
-fn test_scheduler_close_waits_for_published_requests() {
+#[tokio::test]
+async fn test_scheduler_close_waits_for_published_requests() {
   let f = Fixture::new(None);
   let first = f.write(0, block(0));
   let held = f.backend.take();
   let queued = f.write(BLOCK as u64, block(1));
 
-  let (tx, rx) = mpsc::channel();
-  {
+  let mut closing = {
     let scheduler = f.scheduler.clone();
-    thread::spawn(move || {
-      scheduler.close();
-      let _ = tx.send(());
-    });
-  }
-  assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+    tokio::spawn(async move { scheduler.close().await })
+  };
+  assert!(timeout(Duration::from_millis(100), &mut closing)
+    .await
+    .is_err());
 
   complete_write(held, Ok(BLOCK));
   let next = f.backend.take();
-  assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+  assert!(timeout(Duration::from_millis(100), &mut closing)
+    .await
+    .is_err());
 
   complete_write(next, Ok(1));
   let retried = f.backend.take();
-  assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+  assert!(timeout(Duration::from_millis(100), &mut closing)
+    .await
+    .is_err());
 
   complete_write(retried, Ok(BLOCK));
-  rx.recv_timeout(TIMEOUT).expect("close did not finish");
+  timeout(TIMEOUT, closing)
+    .await
+    .expect("close did not finish")
+    .unwrap();
 
-  assert!(result(first).is_ok());
-  assert!(result(queued).is_ok());
-  assert!(f.scheduler.try_pin().is_none());
+  assert!(result(first).await.is_ok());
+  assert!(result(queued).await.is_ok());
+  assert!(f.scheduler.try_pin_owned().is_none());
   assert!(f.backend.is_idle());
 }

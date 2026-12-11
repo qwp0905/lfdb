@@ -1,8 +1,8 @@
 use std::{
   ffi::CString,
-  fs::{Metadata, ReadDir},
-  io::{Error, ErrorKind, IoSlice, Result},
-  path::{Path, PathBuf},
+  fs::ReadDir,
+  io::{IoSlice, Result},
+  path::Path,
   sync::Arc,
 };
 
@@ -13,6 +13,11 @@ use super::OpenFlags;
 pub const IO_RETRY: u8 = 3;
 
 pub enum IOTask {
+  Pread {
+    offset: u64,
+    buf: &'static mut [u8],
+    fulfiller: TaskFulfiller<Result<usize>>,
+  },
   Pwrite {
     offset: u64,
     buf: &'static [u8],
@@ -34,6 +39,9 @@ pub enum IOTask {
     len: u64,
     fulfiller: TaskFulfiller<Result<()>>,
   },
+  FileLen {
+    fulfiller: TaskFulfiller<Result<u64>>,
+  },
 }
 
 pub enum DiskTask {
@@ -41,6 +49,19 @@ pub enum DiskTask {
     path: CString,
     flags: OpenFlags,
     fulfiller: TaskFulfiller<Result<usize>>,
+  },
+  RemoveFile {
+    path: CString,
+    fulfiller: TaskFulfiller<Result<()>>,
+  },
+  Exists {
+    path: CString,
+    fulfiller: TaskFulfiller<Result<bool>>,
+  },
+  Rename {
+    from: CString,
+    to: CString,
+    fulfiller: TaskFulfiller<Result<()>>,
   },
 }
 
@@ -55,26 +76,24 @@ pub enum DiskTask {
  */
 pub trait IOBackend: Send + Sync {
   fn submit(&self, task: IOTask);
-  fn pread(&self, buf: &mut [u8], offset: u64) -> Result<usize>;
-  fn metadata(&self) -> Result<Metadata>;
   fn try_flock(&self) -> Result<bool>;
   fn unlock(&self) -> Result<()>;
 }
 impl dyn IOBackend {
-  /**
-   * Read the entire buffer or fail.
-   *
-   * Short reads are not accepted by block-oriented callers. The same full read is
-   * retried a small number of times and then reported as EOF if it still does not
-   * fill the buffer.
-   */
-  pub fn pread_exact(&self, buf: &mut [u8], offset: u64) -> Result<()> {
-    for _ in 0..IO_RETRY {
-      if buf.len() == self.pread(buf, offset)? {
-        return Ok(());
-      }
-    }
-    Err(Error::from(ErrorKind::UnexpectedEof))
+  pub fn pread_with<T: Send + 'static, F: FnOnce(Result<usize>) -> T + Send + 'static>(
+    &self,
+    buf: &'static mut [u8],
+    offset: u64,
+    callback: F,
+  ) -> AsyncTask<T> {
+    let (fulfiller, done) = create_task_with(callback);
+    let task = IOTask::Pread {
+      offset,
+      buf,
+      fulfiller,
+    };
+    self.submit(task);
+    done
   }
 
   pub fn pwrite_with<
@@ -178,6 +197,12 @@ impl dyn IOBackend {
     self.submit(task);
     done
   }
+  pub fn len(&self) -> AsyncTask<Result<u64>> {
+    let (fulfiller, done) = create_task();
+    let task = IOTask::FileLen { fulfiller };
+    self.submit(task);
+    done
+  }
 }
 
 /**
@@ -198,9 +223,6 @@ pub trait DiskBackend: Send + Sync {
    */
   unsafe fn adopt(&self, raw: usize) -> Box<dyn IOBackend>;
   fn read_dir(&self, path: &Path) -> Result<ReadDir>;
-  fn remove_file(&self, path: &Path) -> Result<()>;
-  fn exists(&self, path: &Path) -> Result<bool>;
-  fn rename(&self, from: &Path, to: &Path) -> Result<()>;
   fn ensure_dir(&self, path: &Path) -> Result<()>;
   /**
    * Joins the I/O threads, so the owner must call it from outside them. Dropping
@@ -213,13 +235,13 @@ impl dyn DiskBackend {
   pub fn open(
     self: &Arc<Self>,
     flags: OpenFlags,
-    path: PathBuf,
+    path: &Path,
   ) -> AsyncTask<Result<Box<dyn IOBackend>>> {
     let this = self.clone();
     // SAFETY: the task is submitted to this backend right below, and its callback runs once.
     let callback = move |result: Result<_>| unsafe { result.map(|raw| this.adopt(raw)) };
 
-    let path = CString::new(path.into_os_string().into_encoded_bytes())
+    let path = CString::new(path.as_os_str().as_encoded_bytes())
       .expect("path must not contains nul string.");
     let (fulfiller, done) = create_task_with(callback);
     let task = DiskTask::Open {
@@ -233,7 +255,7 @@ impl dyn DiskBackend {
   pub fn open_with<T, F>(
     self: &Arc<Self>,
     flags: OpenFlags,
-    path: PathBuf,
+    path: &Path,
     callback: F,
   ) -> AsyncTask<T>
   where
@@ -245,12 +267,43 @@ impl dyn DiskBackend {
     let callback =
       move |result: Result<_>| callback(unsafe { result.map(|raw| this.adopt(raw)) });
 
-    let path = CString::new(path.into_os_string().into_encoded_bytes())
+    let path = CString::new(path.as_os_str().as_encoded_bytes())
       .expect("path must not contains nul string.");
     let (fulfiller, done) = create_task_with(callback);
     let task = DiskTask::Open {
       path,
       flags,
+      fulfiller,
+    };
+    self.submit(task);
+    done
+  }
+
+  pub fn remove_file(&self, path: &Path) -> AsyncTask<Result<()>> {
+    let (fulfiller, done) = create_task();
+    let path = CString::new(path.as_os_str().as_encoded_bytes())
+      .expect("path must not contains nul string.");
+    let task = DiskTask::RemoveFile { path, fulfiller };
+    self.submit(task);
+    done
+  }
+  pub fn exists(&self, path: &Path) -> AsyncTask<Result<bool>> {
+    let (fulfiller, done) = create_task();
+    let path = CString::new(path.as_os_str().as_encoded_bytes())
+      .expect("path must not contains nul string.");
+    let task = DiskTask::Exists { path, fulfiller };
+    self.submit(task);
+    done
+  }
+  pub fn rename(&self, from: &Path, to: &Path) -> AsyncTask<Result<()>> {
+    let (fulfiller, done) = create_task();
+    let from = CString::new(from.as_os_str().as_encoded_bytes())
+      .expect("path must not contains nul string.");
+    let to = CString::new(to.as_os_str().as_encoded_bytes())
+      .expect("path must not contains nul string.");
+    let task = DiskTask::Rename {
+      from,
+      to,
       fulfiller,
     };
     self.submit(task);

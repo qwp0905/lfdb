@@ -40,7 +40,7 @@ impl BulkResult {
   }
 }
 
-fn drain_bulk_once<Policy: CreatablePolicy + Sync>(
+async fn drain_bulk_once<Policy: CreatablePolicy + Sync>(
   policy: &Policy,
   leaf_ptr: Pointer,
   table: &TableHandleRef,
@@ -52,7 +52,7 @@ fn drain_bulk_once<Policy: CreatablePolicy + Sync>(
   let mut splitted = Vec::new();
   let mut ptr = leaf_ptr;
   loop {
-    match append_or_reserve_at_leaf(policy, ptr, must_apply, table, Some(bulk))? {
+    match append_or_reserve_at_leaf(policy, ptr, must_apply, table, Some(bulk)).await? {
       AppendOrReserve::Move(p, kp) => (ptr, must_apply) = (p, kp),
       AppendOrReserve::Conflict {
         owner,
@@ -63,7 +63,7 @@ fn drain_bulk_once<Policy: CreatablePolicy + Sync>(
       } => {
         copy_old.extend(c);
         splitted.extend(s);
-        resolve_conflict(policy, owner)?;
+        resolve_conflict(policy, owner).await?;
         must_apply = resume;
       }
       AppendOrReserve::Done {
@@ -79,25 +79,27 @@ fn drain_bulk_once<Policy: CreatablePolicy + Sync>(
   }
 
   let mut result = BulkResult::new();
-  result.splitted += copy_and_update(policy, leaf_ptr, table, stack.clone(), copy_old)?;
+  result.splitted +=
+    copy_and_update(policy, leaf_ptr, table, stack.clone(), copy_old).await?;
   for (k, p) in splitted {
-    propagate_split(policy, k, p, stack.clone(), table, stack.len())?;
+    propagate_split(policy, k, p, stack.clone(), table, stack.len()).await?;
     result.splitted += 1;
   }
 
   Ok(result)
 }
 
-pub fn fill_stack_from<Policy: ReadonlyPolicy>(
+pub async fn fill_stack_from<Policy: ReadonlyPolicy>(
   policy: &Policy,
-  key: StaticKeyRef,
+  key: StaticKeyRef<'_>,
   table: &TableHandleRef,
   start: Pointer,
   stack: &mut Vec<(Option<StaticKey>, Pointer)>,
 ) -> Result<Pointer> {
   let mut ptr = start;
   while let BTreeNodeView::Internal(node) = policy
-    .fetch_slot(ptr, table)?
+    .fetch_slot(ptr, table)
+    .await?
     .for_read()
     .as_page()
     .view::<BTreeNodeView>()?
@@ -134,7 +136,7 @@ impl<'a, Policy> BulkExecutor<'a, Policy> {
   }
 }
 impl<'a, Policy: CreatablePolicy + Sync> BulkExecutor<'a, Policy> {
-  pub fn drain_once(&mut self) -> Result<Option<BulkResult>> {
+  pub async fn drain_once(&mut self) -> Result<Option<BulkResult>> {
     let Some(KeyPair(current, op, create)) = self.bulk.pop() else {
       return Ok(None);
     };
@@ -146,11 +148,12 @@ impl<'a, Policy: CreatablePolicy + Sync> BulkExecutor<'a, Policy> {
 
     let start = match self.stack.pop() {
       Some((_, p)) => p,
-      None => read_header(&self.policy, &self.table)?.get_root(),
+      None => read_header(&self.policy, &self.table).await?.get_root(),
     };
 
     let leaf_ptr =
-      fill_stack_from(&self.policy, &current, &self.table, start, &mut self.stack)?;
+      fill_stack_from(&self.policy, &current, &self.table, start, &mut self.stack)
+        .await?;
     let stack = self.clone_stack();
 
     let result = drain_bulk_once(
@@ -160,7 +163,8 @@ impl<'a, Policy: CreatablePolicy + Sync> BulkExecutor<'a, Policy> {
       KeyPair(current, op, create),
       &mut self.bulk,
       stack,
-    )?;
+    )
+    .await?;
     Ok(Some(result))
   }
 }

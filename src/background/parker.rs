@@ -1,46 +1,48 @@
-use std::{
-  ops::Deref,
-  sync::{atomic::Ordering, Once},
-};
+use std::{future::poll_fn, mem::ManuallyDrop, ops::Deref, sync::atomic::Ordering, task};
 
 use crate::utils::{
-  loom::{
-    fence,
-    thread::{current, park, Thread},
-    AtomicU8,
-  },
+  loom::{fence, AtomicBool, AtomicU8},
   MsQueue, PushGuard,
 };
 
-/**
- * A tiny one-shot wake-all primitive.
- *
- * `park` waits until the parker is opened, and `wake_all` opens it
- * permanently. Once opened, all current waiters are released and future calls
- * to `park` return immediately.
- *
- * This is a small utility around `Once` used as a wake-all latch. It is not
- * tied to a specific background runtime and could live in the general utility
- * module. Poisoning is intentionally ignored: a panic while opening the latch is
- * treated as a severe programming error, not as a recoverable state.
- */
-pub struct OnceParker(Once);
-
+pub struct OnceParker {
+  opened: AtomicBool,
+  parker: ThreadParker,
+}
 impl OnceParker {
-  pub const fn new() -> Self {
-    Self(Once::new())
+  pub fn new() -> Self {
+    Self {
+      opened: AtomicBool::new(false),
+      parker: ThreadParker::new(),
+    }
   }
 
-  pub fn park(&self) {
-    self.0.wait_force();
+  pub async fn park(&self) {
+    loop {
+      if self.is_woken() {
+        return;
+      }
+
+      if self
+        .parker
+        .poll_with(|| self.is_woken().then_some(()))
+        .await
+        .is_some()
+      {
+        return;
+      };
+    }
   }
 
   pub fn wake_all(&self) {
-    self.0.call_once_force(|_| ());
+    if self.opened.fetch_or(true, Ordering::AcqRel) {
+      return;
+    }
+    self.parker.wake_all();
   }
 
   pub fn is_woken(&self) -> bool {
-    self.0.is_completed()
+    self.opened.load(Ordering::Acquire)
   }
 }
 impl Default for OnceParker {
@@ -55,18 +57,18 @@ const STATE_CANCELED: u8 = 2;
 
 pub(crate) struct Waker {
   state: AtomicU8,
-  thread: Thread,
+  inner: task::Waker,
 }
 impl Waker {
-  fn new() -> Self {
+  fn new(inner: task::Waker) -> Self {
     Self {
       state: AtomicU8::new(STATE_QUEUED),
-      thread: current(),
+      inner,
     }
   }
 
   fn try_park(&self) -> bool {
-    if self
+    self
       .state
       .compare_exchange(
         STATE_QUEUED,
@@ -74,19 +76,18 @@ impl Waker {
         Ordering::Relaxed,
         Ordering::Relaxed,
       )
-      .is_err()
-    {
-      return false;
-    }
-    park();
-
-    let _ = self.state.compare_exchange(
-      STATE_PARKED,
-      STATE_CANCELED,
-      Ordering::Relaxed,
-      Ordering::Relaxed,
-    );
-    true
+      .is_ok()
+  }
+  fn clear_park(&self) -> bool {
+    self
+      .state
+      .compare_exchange(
+        STATE_PARKED,
+        STATE_CANCELED,
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+      )
+      .is_ok()
   }
   fn try_wake(&self) -> bool {
     match self.state.swap(STATE_CANCELED, Ordering::Relaxed) {
@@ -95,7 +96,7 @@ impl Waker {
       STATE_CANCELED => return false,
       _ => unreachable!(),
     };
-    self.thread.unpark();
+    self.inner.wake_by_ref();
     true
   }
 
@@ -160,25 +161,84 @@ impl<Q: WakerQueue<Waker>> ThreadParker<Q> {
       false
     });
   }
-  pub fn park_or_cancel<T>(&self, has_next: impl FnOnce() -> Option<T>) -> Option<T> {
-    let waker = Waker::new();
-    let guard = self.queue.push(waker);
+
+  pub async fn poll_with<T, F: FnOnce() -> Option<T>>(&self, has_next: F) -> Option<T> {
+    let mut has_next = Some(has_next);
+    let mut guard: Option<ClearPark<'_, Q>> = None;
+    poll_fn(move |cx| {
+      let Some(has_next) = has_next.take() else {
+        if let Some(guard) = guard.take() {
+          guard.disarm();
+        }
+        return task::Poll::Ready(None);
+      };
+
+      match self.register(has_next, cx.waker().clone()) {
+        RegisterState::Registered(g) => guard = Some(g),
+        RegisterState::Canceled(v) => return task::Poll::Ready(Some(v)),
+        RegisterState::Woken => return task::Poll::Ready(None),
+      };
+      task::Poll::Pending
+    })
+    .await
+  }
+
+  pub fn register<T>(
+    &self,
+    has_next: impl FnOnce() -> Option<T>,
+    waker: task::Waker,
+  ) -> RegisterState<'_, Q, T> {
+    let guard = self.queue.push(Waker::new(waker));
     // Pairs with the fence in wake, so either the waker finds this entry or
     // has_next sees the work published before the wake.
     fence(Ordering::SeqCst);
     let Some(next) = has_next() else {
-      guard.try_park();
-      return None;
+      if !guard.try_park() {
+        return RegisterState::Woken;
+      };
+      return RegisterState::Registered(ClearPark::new(guard, self));
     };
     if !guard.try_cancel() {
       self.wake_once();
     }
-    Some(next)
+    RegisterState::Canceled(next)
   }
 }
 impl<Q: WakerQueue<Waker>> Drop for ThreadParker<Q> {
   fn drop(&mut self) {
     self.wake_all();
+  }
+}
+
+pub enum RegisterState<'a, Q: WakerQueue<Waker> + 'a, T> {
+  Registered(ClearPark<'a, Q>),
+  Canceled(T),
+  Woken,
+}
+
+pub struct ClearPark<'a, Q: WakerQueue<Waker> + 'a> {
+  guard: ManuallyDrop<Q::PushRef<'a>>,
+  parker: &'a ThreadParker<Q>,
+}
+impl<'a, Q: WakerQueue<Waker> + 'a> ClearPark<'a, Q> {
+  const fn new(guard: Q::PushRef<'a>, parker: &'a ThreadParker<Q>) -> Self {
+    Self {
+      guard: ManuallyDrop::new(guard),
+      parker,
+    }
+  }
+  pub fn disarm(self) {
+    let mut this = ManuallyDrop::new(self);
+    this.guard.clear_park();
+    unsafe { ManuallyDrop::drop(&mut this.guard) };
+  }
+}
+impl<'a, Q: WakerQueue<Waker> + 'a> Drop for ClearPark<'a, Q> {
+  fn drop(&mut self) {
+    if !self.guard.clear_park() {
+      self.parker.wake_once();
+    }
+    unsafe { ManuallyDrop::drop(&mut self.guard) };
   }
 }
 
